@@ -1,0 +1,11 @@
+services:
+  vaani:
+    build: .
+    container_name: vaani
+    ports:
+      - "8000:8000"
+    environment:
+      # Optional. Leave empty and the app still starts; AI answers show "key not set".
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - MODEL=${MODEL:-llama-3.3-70b-versatile}
+    restart: unless-stopped
