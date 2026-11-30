@@ -62,18 +62,59 @@ def groq_key():
     return (os.getenv("GROQ_API_KEY") or "").strip().strip('"').strip("'")
 
 
-def groq_chat(messages, temperature=0.3, max_tokens=300, timeout=12, json_mode=False):
-    """Call Groq's OpenAI-compatible API directly with httpx (no extra SDK needed)."""
+_MODEL_CACHE = {"name": None}
+PREFERRED_MODELS = ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "openai/gpt-oss-20b",
+                    "llama-3.1-8b-instant", "qwen/qwen3-32b", "moonshotai/kimi-k2-instruct"]
+
+
+def _groq_models():
+    """Ask Groq which chat models this key can use right now."""
     import httpx
-    body = {"model": os.getenv("MODEL", MODEL), "messages": messages, "temperature": temperature,
-            "max_tokens": max_tokens}
-    if json_mode:
-        body["response_format"] = {"type": "json_object"}
-    r = httpx.post("https://api.groq.com/openai/v1/chat/completions", json=body, timeout=timeout,
-                   headers={"Authorization": f"Bearer {groq_key()}"})
+    r = httpx.get("https://api.groq.com/openai/v1/models", timeout=8,
+                  headers={"Authorization": f"Bearer {groq_key()}"})
     if r.status_code != 200:
-        raise RuntimeError(f"Groq {r.status_code}: {r.text[:200]}")
-    return r.json()["choices"][0]["message"]["content"]
+        raise RuntimeError(f"Groq models {r.status_code}: {r.text[:200]}")
+    ids = [m.get("id", "") for m in r.json().get("data", []) if m.get("active", True)]
+    skip = ("whisper", "tts", "guard", "playai", "orpheus", "distil", "prompt-guard")
+    return [i for i in ids if i and not any(x in i.lower() for x in skip)]
+
+
+def _pick_model(exclude=()):
+    models = _groq_models()
+    for m in [os.getenv("MODEL", "")] + PREFERRED_MODELS:
+        if m and m in models and m not in exclude:
+            return m
+    rest = [m for m in models if m not in exclude]
+    if not rest:
+        raise RuntimeError("No usable Groq chat model found for this key")
+    return rest[0]
+
+
+def groq_chat(messages, temperature=0.3, max_tokens=300, timeout=12, json_mode=False):
+    """Call Groq's OpenAI-compatible API directly with httpx. If the model is retired or
+    unavailable, automatically switch to a model this key can use."""
+    import httpx
+    tried = []
+    model = _MODEL_CACHE["name"] or os.getenv("MODEL") or MODEL
+    for _ in range(3):
+        body = {"model": model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        if json_mode:
+            body["response_format"] = {"type": "json_object"}
+        r = httpx.post("https://api.groq.com/openai/v1/chat/completions", json=body, timeout=timeout,
+                       headers={"Authorization": f"Bearer {groq_key()}"})
+        if r.status_code == 200:
+            _MODEL_CACHE["name"] = model
+            msg = r.json()["choices"][0]["message"]
+            text = msg.get("content") or ""
+            return re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+        err = r.text[:300]
+        tried.append(model)
+        model_problem = r.status_code in (400, 404) and ("model" in err.lower() or "decommission" in err.lower())
+        if r.status_code == 401 or not model_problem:
+            raise RuntimeError(f"Groq {r.status_code}: {err}")
+        print(f"model {model} unavailable ({r.status_code}); picking another")
+        model = _pick_model(exclude=tried)
+    raise RuntimeError(f"Groq: no working model after trying {tried}")
 
 
 SYSTEM = """Turn the user's spoken command (English/Hindi/Hinglish) into ONE JSON object. JSON only.
@@ -649,6 +690,17 @@ def execute(p, raw_text):
 
 class Command(BaseModel):
     text: str
+
+
+@app.get("/ai-test")
+def ai_test():
+    if not groq_key():
+        return {"ok": False, "problem": "GROQ_API_KEY is not set"}
+    try:
+        reply = groq_chat([{"role": "user", "content": "Reply with just the word: namaste"}], max_tokens=20)
+        return {"ok": True, "model": _MODEL_CACHE["name"], "reply": reply}
+    except Exception as e:
+        return {"ok": False, "model_tried": _MODEL_CACHE["name"] or os.getenv("MODEL") or MODEL, "error": str(e)[:400]}
 
 
 @app.get("/health")
