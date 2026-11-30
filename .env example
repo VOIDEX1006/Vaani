@@ -1,0 +1,3 @@
+# Optional. The app starts without this file.
+GROQ_API_KEY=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
+MODEL=llama-3.3-70b-versatile
