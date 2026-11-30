@@ -125,6 +125,8 @@ SYSTEM = """Turn the user's spoken command (English/Hindi/Hinglish) into ONE JSO
 {"intent":"compare","query":"product","budget":number|null}  (user wants cheapest across apps)
 {"intent":"food","app":"swiggy|zomato","query":"dish"} | {"intent":"cab","dest":"..."} | {"intent":"news"}
 {"intent":"hotel","place":"...","budget":number|null}
+{"intent":"clarify","question":"short question in the user's language","options":["up to 4 short answers"],"template":"the full request with {} where the answer goes"}
+If the request is missing something essential (what, where, whom, which), use "clarify" instead of guessing.
 {"intent":"chat","reply":"short spoken answer, max 2 sentences"}"""
 
 
@@ -256,6 +258,8 @@ HINDI.update({
     "समराइज": "summarize", "समराइज़": "summarize", "डीएम": "dm", "रिपोर्ट": "report", "बिल": "bill",
     "चैटजीपीटी": "chatgpt", "चैट जीपीटी": "chatgpt", "चैट जी पी टी": "chatgpt", "जेमिनी": "gemini",
     "पर्प्लेक्सिटी": "perplexity", "क्लॉड": "claude", "पूछो": "pucho", "लिखो": "likho", "बनाओ": "banao", "और": "aur",
+    "दवाई": "dawai", "दवाइयां": "dawai", "दवा": "dawa", "कुछ": "kuch", "बस": "bus", "फिल्म": "movie", "सिनेमा": "cinema", "राशन": "grocery", "सामान": "saman", "किसी को": "kisi ko",
+    "रहने दो": "cancel", "छोड़ो": "cancel", "कैंसल": "cancel",
     "के लिए": "liye", "लिए": "liye", "शो": "show", "फाइंड": "find", "प्ले स्टोर": "play store", "कैमरा": "camera", "मूवी": "movie",
     "न्यूज़": "news", "होटल्स": "hotels", "फ्लाइट": "flight", "फ्लाइट्स": "flights", "टिकट": "ticket",
     "यूट्यूब": "youtube", "क्या": "kya", "कितना": "kitna", "चलाइए": "chalao", "बजाइए": "bajao", "खोलिए": "kholo",
@@ -309,10 +313,75 @@ def drop_budget(t):
 
 
 # ---------------- Rule-based brain (fast, offline, no key) ----------------
+# ---------------- Two-way conversation: ask when something important is missing ----------------
+CLARIFY = {
+    "ticket": ("Ticket for what? Train, bus, flight or movie?", "किस चीज़ का टिकट? ट्रेन, बस, फ्लाइट या मूवी?",
+               [("Train", "ट्रेन"), ("Bus", "बस"), ("Flight", "फ्लाइट"), ("Movie", "मूवी")], "{} ticket"),
+    "train": ("From where to where?", "कहां से कहां जाना है?", [], "train ticket {}"),
+    "bus": ("From where to where?", "कहां से कहां जाना है?", [], "bus ticket {}"),
+    "flight": ("From where to where?", "कहां से कहां जाना है?", [], "flight ticket {}"),
+    "movie": ("Which movie, and in which city?", "कौन सी फिल्म, और किस शहर में?", [], "movie ticket {}"),
+    "call": ("Whom should I call? Say a name or a number.", "किसको कॉल करूं? नाम या नंबर बोलिए।", [], "call {}"),
+    "message": ("What should I write?", "क्या लिखूं?", [], "whatsapp message {who} saying {}"),
+    "order": ("What would you like to order?", "क्या मंगाना है?",
+              [("Food", "खाना"), ("Groceries", "राशन"), ("Medicine", "दवाई")], "order {}"),
+    "play": ("Which song or video should I play?", "कौन सा गाना या वीडियो चलाऊं?",
+             [("Bhajan", "भजन"), ("Old songs", "पुराने गाने"), ("News", "समाचार")], "play {} on youtube"),
+    "maps": ("Where do you want to go?", "कहां जाना है?", [], "directions to {}"),
+    "cab": ("Where should the cab take you?", "कैब से कहां जाना है?", [], "book a cab to {}"),
+    "hotel": ("In which city do you need a hotel?", "किस शहर में होटल चाहिए?", [], "hotel in {}"),
+    "stock": ("Which company's share price?", "किस कंपनी का भाव बताऊं?",
+              [("Reliance", "रिलायंस"), ("TCS", "टीसीएस"), ("Nifty", "निफ्टी")], "{} share price"),
+    "unknown": ("Sorry, I didn't understand. What should I do?", "माफ़ कीजिए, मैं समझी नहीं। क्या करना है?",
+                [("Play a bhajan", "भजन चलाओ"), ("Call family", "कॉल करो"), ("Today's news", "आज की खबरें")], "{}"),
+}
+
+
+def clarify(kind, **fill):
+    q_en, q_hi, opts, template = CLARIFY[kind]
+    for k, v in fill.items():
+        template = template.replace("{" + k + "}", v)
+    template = re.sub(r"\{(?!\})[a-z]+\}", "", template)
+    return {"intent": "clarify", "kind": kind, "q_en": q_en, "q_hi": q_hi, "options": opts,
+            "template": re.sub(r"\s+", " ", template).strip()}
+
+
 def rule_parse(text):
     t = norm(text)
     if not t:
         return None
+
+    if has(t, r"^(cancel|stop|ruko|nahi|no)$"):
+        return {"intent": "chat", "reply": "Okay, cancelled.", "reply_hi": "ठीक है, रहने दिया।"}
+
+    # ---- tickets: train / bus / flight / movie (ask what kind, then the route) ----
+    if has(t, r"\b(ticket|tickets|booking)\b") or (has(t, r"\b(book|bukk)\b") and
+                                                      not has(t, r"\b(cab|taxi|uber|ola|rapido|auto|hotel|hotels|room)\b")):
+        rest = strip_words(t, ["book", "booking", "ticket", "tickets", "karo", "kar", "do", "dena", "a", "an", "the",
+                               "me", "mera", "mere", "liye", "for", "please", "chahiye", "ek", "one", "want", "i", "to",
+                               "train", "trains", "rail", "irctc", "bus", "flight", "flights", "plane", "movie", "film",
+                               "cinema", "ki", "ka", "ke", "kal", "aaj"])
+        if has(t, r"\b(movie|film|cinema|picture)\b"):
+            if not rest:
+                return clarify("movie")
+            return {"intent": "search", "query": f"{rest} movie tickets", "speak": f"Here are tickets for {rest}",
+                    "speak_hi": "फिल्म के टिकट दिखा रही हूं"}
+        if has(t, r"\b(flight|flights|plane|hawai|aeroplane)\b"):
+            if not rest:
+                return clarify("flight")
+            return {"intent": "open_url", "url": "https://www.google.com/travel/flights?q=" + q("Flights " + rest.replace(" se ", " to ")),
+                    "speak": "Here are the flights", "speak_hi": "फ्लाइट दिखा रही हूं"}
+        if has(t, r"\b(bus|buses)\b"):
+            if not rest:
+                return clarify("bus")
+            return {"intent": "search", "query": "bus tickets " + rest.replace(" se ", " to "),
+                    "speak": "Here are the buses", "speak_hi": "बसें दिखा रही हूं"}
+        if has(t, r"\b(train|trains|rail|irctc)\b"):
+            if not rest:
+                return clarify("train")
+            return {"intent": "search", "query": "train tickets " + rest.replace(" se ", " to "),
+                    "speak": "Here are the trains", "speak_hi": "ट्रेनें दिखा रही हूं"}
+        return clarify("ticket")
 
     # ---- food delivery ----
     if has(t, r"\b(swiggy|zomato|khana|pizza|biryani|burger|food|dosa|momos|paneer|thali)\b") and \
@@ -337,6 +406,16 @@ def rule_parse(text):
                                             "site", "website", "milega", "milegi", "get", "can", "i", "will", "be"])
         return {"intent": "compare", "query": item, "budget": budget}
 
+    # ---- groceries / medicine (answers to "what to order?") ----
+    if has(t, r"\b(grocery|groceries|saman|ration)\b"):
+        item = strip_words(t, ["order", "grocery", "groceries", "saman", "ration", "mangao", "karo", "buy", "the", "some"])
+        return {"intent": "shop", "store": "blinkit", "query": item or "groceries", "budget": None}
+    if has(t, r"\b(medicine|medicines|dawai|dawa|tablet)\b") and has(t, r"\b(order|mangao|buy|kharid)\w*"):
+        item = strip_words(t, ["order", "medicine", "medicines", "dawai", "dawa", "mangao", "karo", "buy", "the"])
+        return {"intent": "open_url", "url": "https://www.1mg.com/search/all?name=" + q(item or "medicine"),
+                "speak": "Opening the medicine store. Please check with your doctor before buying.",
+                "speak_hi": "दवाई की दुकान खोल रही हूं। खरीदने से पहले डॉक्टर से पूछ लीजिए।"}
+
     # ---- shopping ----
     if has(t, r"\b(flipkart|amazon|meesho|blinkit|buy|order|mangao|shopping|kharidna)\b"):
         store = next((x for x in ["amazon", "meesho", "blinkit", "flipkart"] if x in t), "flipkart")
@@ -347,6 +426,8 @@ def rule_parse(text):
                                   "within", "rs", "rupees", "flipkart", "amazon", "meesho", "blinkit", "open",
                                   "karo", "do", "kharidna", "hai", "i", "want", "to", "chahiye", "good", "best", "cheap", "dikhao",
                                   "batao", "kuch", "please", "kholo", "khol", "launch", "start", "app"])
+        if not item and not has(t, r"\b(flipkart|amazon|meesho|blinkit)\b"):
+            return clarify("order")
         return {"intent": "shop", "store": store, "query": item, "budget": budget}
 
     # ---- cab ----
@@ -354,12 +435,16 @@ def rule_parse(text):
         dest = strip_words(t, ["book", "a", "an", "cab", "taxi", "uber", "ola", "rapido", "auto", "to", "for",
                                "me", "karo", "bulao", "jana", "se", "tak", "le", "chalo", "get", "under", "do", "mere", "liye", "ke",
                                "open", "kholo", "khol", "launch", "start", "app"])
+        if not dest and not has(t, r"\b(open|kholo|khol)\b"):
+            return clarify("cab")
         return {"intent": "cab", "dest": dest}
 
     # ---- trains ----
     if has(t, r"\b(train|trains|irctc)\b"):
         route = strip_words(t, ["show", "find", "book", "train", "trains", "irctc", "ticket", "batao", "dikhao", "ki",
                                 "kab", "hai", "jana"])
+        if not route:
+            return clarify("train")
         return {"intent": "search", "query": "trains " + route.replace(" se ", " to "), "speak": "Here are the trains",
                 "speak_hi": "ट्रेनें दिखा रही हूं"}
 
@@ -382,6 +467,8 @@ def rule_parse(text):
                                     "at", "near", "under", "below", "within", "rs", "rupees", "per", "night",
                                     "for", "book", "batao", "dikhao", "dhundo", "chahiye", "mein", "me", "ka",
                                     "ke", "ki", "of", "around", "search", "price", "rate", "to", "upto", "up", "with"])
+        if not place and not has(t, r"\b(near me|nearby|paas)\b"):
+            return clarify("hotel")
         return {"intent": "hotel", "place": place, "budget": budget}
 
     # ---- PDF / document: ask the user to pick the file (before AI apps: "summarize this pdf in chatgpt") ----
@@ -422,6 +509,8 @@ def rule_parse(text):
     if has(t, r"\b(stock|share price|share ka|bhav)\b"):
         name = strip_words(t, ["what", "what's", "whats", "is", "the", "of", "stock", "share", "price",
                                "today", "current", "check", "tell", "me", "ka", "kya", "hai", "bhav"])
+        if not name:
+            return clarify("stock")
         return {"intent": "search", "query": f"{name} share price", "speak": f"Checking {name} share price"}
 
     # youtube / music
@@ -429,6 +518,8 @@ def rule_parse(text):
         query = strip_words(t, ["open", "youtube", "yt", "on", "in", "and", "play", "search", "for",
                                 "bajao", "chalao", "laga", "lagao", "do", "kholo", "pe", "par", "me", "mein",
                                 "start", "launch", "go", "to", "some", "a", "gaana", "gana", "song", "karo", "video", "music"])
+        if not query and not has(t, r"\b(open|kholo|khol|youtube|yt)\b"):
+            return clarify("play")
         return {"intent": "youtube", "query": query}
 
     # ---- Instagram DM ----
@@ -452,6 +543,8 @@ def rule_parse(text):
         body = m.group(2).strip() if m else strip_words(t, ["send", "a", "message", "msg", "on", "whatsapp",
                                                             "open", "to", "bhejo", "kholo", "text", "karo",
                                                             who or "zzz"])
+        if not body and not has(t, r"\b(open|kholo|khol)\b"):
+            return clarify("message", who=("to " + who) if who else "")
         return {"intent": "whatsapp", "text": body, "to": who}
 
     # call
@@ -460,7 +553,9 @@ def rule_parse(text):
         who = find_contact(t)
         if len(digits) < 5 and who:
             return {"intent": "call", "number": CONTACTS.get(who, ""), "to": who}
-        return {"intent": "call", "number": digits if len(digits) >= 5 else ""}
+        if len(digits) < 5:
+            return clarify("call")
+        return {"intent": "call", "number": digits}
 
     # maps
     if has(t, r"\b(direction|directions|navigate|route|map|maps|where is|near me|nearby|rasta|kaise jaye)\b"):
@@ -468,7 +563,9 @@ def rule_parse(text):
                                 "to", "the", "map", "maps", "open", "on", "where", "is", "rasta", "kaise",
                                 "jaye", "take", "for", "search", "find", "show"])
         if not query:
-            return {"intent": "open_url", "url": "https://maps.google.com", "speak": "Opening Maps"}
+            if has(t, r"\b(open|kholo|khol)\b"):
+                return {"intent": "open_url", "url": "https://maps.google.com", "speak": "Opening Maps"}
+            return clarify("maps")
         return {"intent": "maps", "query": query}
 
     # weather
@@ -537,6 +634,18 @@ def execute(p, raw_text):
     if i == "search":
         query = p.get("query") or raw_text
         return out(i, T(p.get("speak") or f"Searching {query}", p.get("speak_hi") or "ढूंढ रही हूं"), f"https://www.google.com/search?q={q(query)}")
+
+    if i == "clarify":
+        use_hi = hi or p.get("_lang") == "hi"
+        question = p.get("question") or (p.get("q_hi") if use_hi else p.get("q_en")) or "What exactly should I do?"
+        opts = [(o[1] if use_hi else o[0]) if isinstance(o, (list, tuple)) else str(o) for o in (p.get("options") or [])]
+        if p.get("kind") == "call":
+            opts = [n.title() for n, num in CONTACTS.items() if num][:4]
+        template = p.get("template") or "{}"
+        if "{}" not in template:
+            template = template + " {}"
+        return {"intent": "clarify", "speak": question, "action": "listen", "url": None, "app_url": None,
+                "data": {"options": opts[:4], "pending": template, "question": question}}
 
     if i == "pick_file":
         return {"intent": "pick_file", "speak": T("Choose the PDF and I'll explain it", "PDF चुनिए, मैं पढ़कर समझाऊंगी"),
@@ -675,7 +784,7 @@ def execute(p, raw_text):
         return out(i, T(p.get("speak") or "Opening it", p.get("speak_hi") or "खोल रही हूं"), p["url"])
 
     if i == "chat" and p.get("reply"):
-        r = p["reply"]
+        r = p.get("reply_hi") if (hi and p.get("reply_hi")) else p["reply"]
         if hi and r.startswith("It's "):
             r = "अभी " + r[5:] + " बजे हैं"
         elif hi and r.startswith("Today is "):
@@ -684,12 +793,16 @@ def execute(p, raw_text):
             r = "नमस्ते, मैं वाणी हूं। बोलिए, क्या करना है?"
         return out("chat", r)
 
-    # last resort: Google it
+    # last resort: a short unclear command -> ask back; a longer one -> Google it
+    if len(raw_text.split()) <= 3 and not p:
+        return execute(dict(clarify("unknown"), _lang=p.get("_lang") if p else None), raw_text)
     return out("search", T("Here's what I found", "यह मिला"), f"https://www.google.com/search?q={q(raw_text)}")
 
 
 class Command(BaseModel):
     text: str
+    pending: str | None = None   # follow-up: the earlier request with {} where this answer goes
+    lang: str | None = None
 
 
 @app.get("/ai-test")
@@ -726,7 +839,11 @@ def handle(cmd: Command):
     text = (cmd.text or "").strip()
     if not text:
         return out("error", "I didn't hear anything. Try again.")
+    if cmd.pending and "{}" in cmd.pending and not has(norm(text), r"^(cancel|stop|ruko)$"):
+        text = re.sub(r"\s+", " ", cmd.pending.replace("{}", text)).strip()
     p = rule_parse(text)
+    if p is not None and cmd.lang:
+        p["_lang"] = cmd.lang
     source = "rules"
     if p is None and groq_key():
         try:
@@ -908,6 +1025,9 @@ header{width:100%;display:flex;justify-content:space-between;align-items:center;
 #line.small{font-size:32px}
 #price{font-size:56px;font-weight:300;letter-spacing:-1px;display:none}
 #price small{font-size:20px;color:var(--muted);margin-left:6px}
+#opts{display:none;flex-wrap:wrap;justify-content:center;gap:10px;margin-top:14px;max-width:100%}
+#opts button{border:1px solid #E5DCCD;background:#fff;color:var(--ink);font:inherit;font-size:21px;padding:12px 20px;border-radius:999px;box-shadow:0 2px 8px #0000000d}
+#line.question{font-family:Mukta,system-ui,sans-serif;font-size:30px;line-height:1.3}
 #pick{display:none;margin-top:6px;padding:16px 30px;border-radius:999px;border:0;background:var(--c);color:#fff;font:inherit;font-size:22px}
 #go{display:none;margin-top:6px;padding:14px 30px;border-radius:999px;background:var(--ink);color:#fff;text-decoration:none;font-size:21px}
 .fade{animation:fade .45s ease}@keyframes fade{from{opacity:0;transform:translateY(8px)}}
@@ -948,7 +1068,7 @@ body.ask .halo{background:radial-gradient(circle,#6366F133,transparent 70%)}
  <div id="said"></div>
  <div id="line"></div>
  <div id="price"></div>
- <a id="go"></a><button id="pick"></button>
+ <a id="go"></a><button id="pick"></button><div id="opts"></div>
 </section>
 <div class="micwrap"><div class="halo"></div><div class="ring"></div><div class="ring"></div>
  <button id="mic" aria-label="speak"><svg viewBox="0 0 24 24"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-6a3.5 3.5 0 1 0-7 0v6A3.5 3.5 0 0 0 12 15Zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.9V20H8.5a1 1 0 1 0 0 2h7a1 1 0 1 0 0-2H13v-2.6a6 6 0 0 0 5-5.9Z"/></svg>
@@ -961,7 +1081,7 @@ const T={hi:{lang:"hi-IN",sw:"<b>हि</b> · EN",g:["सुप्रभात"
  en:{lang:"en-IN",sw:"हि · <b>EN</b>",g:["Good morning","Hello","Good evening"],q:"What can I do for you?",
   idle:"Tap and speak",listen:"Listening…",think:"One moment…",err:"I couldn't hear you. Tap again.",net:"Connection problem. Please try again.",open:"Open",chrome:"Please open in Chrome",
   ask:"✨ AI",back:"✕ AI",askq:"Ask me anything",askg:"I'll explain",askh:"e.g. Is this message a scam?"}};
-let MODE="do",HIST=[];
+let MODE="do",HIST=[],PENDING=null;
 let L="hi",busy=false,rec=null;
 const $=id=>document.getElementById(id),B=document.body;
 function show(said,line,opts){opts=opts||{};$("said").textContent=said||"";const l=$("line");l.textContent=line;l.className=line.length>40?"small fade":"fade";
@@ -980,12 +1100,17 @@ function say(t,done){let f=false;const fin=()=>{if(!f){f=true;done&&done()}};
  setTimeout(fin,Math.min(25000,1500+t.length*80))}
 async function send(text){if(busy)return;busy=true;B.classList.add("thinking");show(text,T[L].think);$("hint").textContent="";
  try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),MODE==="ask"?20000:12000);
-  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text};
+  const pend=PENDING;PENDING=null;hideOpts();
+  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text,pending:pend,lang:L};
   const r=await fetch(ep,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:ctl.signal});clearTimeout(to);
   if(!r.ok)throw new Error("Server "+r.status);
   const d=await r.json();B.classList.remove("thinking");const isAndroid=/Android/i.test(navigator.userAgent);const target=(isAndroid&&d.app_url)?d.app_url:d.url;const go=d.action==="open_url"&&target;
   const price=d.intent==="stock"&&d.data&&d.data.price?Number(d.data.price).toLocaleString("en-IN",{maximumFractionDigits:2}):null;
   if(d.data&&d.data.copy){try{navigator.clipboard.writeText(d.data.copy)}catch(e){}}
+  if(d.action==="listen"){const q=d.data||{};PENDING=q.pending||null;show(text,"");
+   const l=$("line");l.textContent=d.speak;l.className="question fade";showOpts(q.options||[]);
+   $("hint").textContent=L==="hi"?"बोलिए, या कोई बटन दबाइए":"Speak, or tap an answer";
+   busy=false;say(d.speak,()=>{if(PENDING&&!rec)setTimeout(()=>{try{startListen()}catch(e){}},250)});return}
   if(d.action==="pick_file"){show(text,"",{pick:true});status("speak");say(d.speak,()=>{$("line").textContent=""});$("hint").textContent=T[L].idle;busy=false;return}
   show(text,"",{price:price,cur:d.data&&d.data.currency==="INR"?"₹":(d.data&&d.data.currency)||""});status("speak");
   if(MODE==="ask"){HIST.push({role:"user",content:text},{role:"assistant",content:d.speak});HIST=HIST.slice(-6);$("hint").textContent=T[L].askq}
@@ -996,15 +1121,22 @@ async function send(text){if(busy)return;busy=true;B.classList.add("thinking");s
  }catch(e){B.classList.remove("thinking");show(text,"");status("speak");say(T[L].net,()=>status("done"));
   $("hint").textContent=(e.name==="AbortError"?"Timeout: server took too long":String(e.message||e)).slice(0,80)}
  busy=false}
+function hideOpts(){const o=$("opts");o.innerHTML="";o.style.display="none"}
+function showOpts(list){const o=$("opts");o.innerHTML="";list.forEach(x=>{const b=document.createElement("button");b.textContent=x;
+ b.onclick=()=>{if(rec){try{rec.abort()}catch(e){}rec=null;B.classList.remove("listening")}speechSynthesis.cancel();send(x)};o.appendChild(b)});
+ o.style.display=list.length?"flex":"none"}
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-$("mic").onclick=()=>{if(rec){rec.stop();return}if(busy)return;
+$("mic").onclick=()=>startListen();
+function startListen(){if(rec){rec.stop();return}if(busy)return;
  if(!SR){$("hint").textContent=T[L].chrome;return}
  speechSynthesis.cancel();rec=new SR();rec.lang=T[L].lang;rec.interimResults=true;let final="";
  rec.onstart=()=>{B.classList.add("listening");show("","…");$("hint").textContent=T[L].listen};
  rec.onresult=e=>{let t="";for(const x of e.results){t+=x[0].transcript;if(x.isFinal)final=t}$("line").textContent=t;$("line").className=t.length>40?"small":""};
  rec.onerror=()=>{};
- rec.onend=()=>{B.classList.remove("listening");rec=null;if(final.trim())send(final.trim());else{show("",T[L].err);$("hint").textContent=T[L].idle}};
- rec.start()};
+ rec.onend=()=>{B.classList.remove("listening");rec=null;if(final.trim())send(final.trim());
+  else if(PENDING){$("hint").textContent=L==="hi"?"माइक दबाकर जवाब दीजिए, या कोई बटन दबाइए":"Tap the mic to answer, or tap a button"}
+  else{show("",T[L].err);$("hint").textContent=T[L].idle}};
+ rec.start()}
 $("lang").onclick=()=>{L=L==="hi"?"en":"hi";greet()};
 $("pick").onclick=()=>$("file").click();
 $("file").onchange=()=>{const f=$("file").files[0];$("file").value="";if(!f)return;
