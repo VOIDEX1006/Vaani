@@ -54,15 +54,27 @@ pool = ThreadPoolExecutor(max_workers=4)
 # ---------------- Optional LLM (only used when rules can't understand) ----------------
 # Optional AI key (free: https://console.groq.com/keys). Set GROQ_API_KEY in .env, see .env.example.
 # Without it Vaani still starts and all core voice commands work; AI mode says "key not set".
-GROQ_KEY = os.getenv("GROQ_API_KEY") or ""
-llm = None
 MODEL = os.getenv("MODEL", "llama-3.3-70b-versatile")
-if GROQ_KEY:
-    try:
-        from openai import OpenAI
-        llm = OpenAI(api_key=GROQ_KEY, base_url="https://api.groq.com/openai/v1")
-    except Exception as e:
-        print("LLM disabled:", e)
+
+
+def groq_key():
+    """Read the key on every call, so a key added later (e.g. in Vercel) works without code changes."""
+    return (os.getenv("GROQ_API_KEY") or "").strip().strip('"').strip("'")
+
+
+def groq_chat(messages, temperature=0.3, max_tokens=300, timeout=12, json_mode=False):
+    """Call Groq's OpenAI-compatible API directly with httpx (no extra SDK needed)."""
+    import httpx
+    body = {"model": os.getenv("MODEL", MODEL), "messages": messages, "temperature": temperature,
+            "max_tokens": max_tokens}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    r = httpx.post("https://api.groq.com/openai/v1/chat/completions", json=body, timeout=timeout,
+                   headers={"Authorization": f"Bearer {groq_key()}"})
+    if r.status_code != 200:
+        raise RuntimeError(f"Groq {r.status_code}: {r.text[:200]}")
+    return r.json()["choices"][0]["message"]["content"]
+
 
 SYSTEM = """Turn the user's spoken command (English/Hindi/Hinglish) into ONE JSON object. JSON only.
 {"intent":"youtube","query":"..."} | {"intent":"stock","ticker":"YAHOO_TICKER","name":"..."} (NSE stocks end .NS)
@@ -76,12 +88,8 @@ SYSTEM = """Turn the user's spoken command (English/Hindi/Hinglish) into ONE JSO
 
 
 def llm_parse(text):
-    res = llm.chat.completions.create(
-        model=MODEL, temperature=0, response_format={"type": "json_object"},
-        messages=[{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}],
-        timeout=8,
-    )
-    return json.loads(res.choices[0].message.content)
+    return json.loads(groq_chat([{"role": "system", "content": SYSTEM}, {"role": "user", "content": text}],
+                                temperature=0, max_tokens=200, timeout=8, json_mode=True))
 
 
 # ---------------- Data ----------------
@@ -645,7 +653,8 @@ class Command(BaseModel):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "llm": bool(llm)}
+    k = groq_key()
+    return {"ok": True, "llm": bool(k), "key_looks_valid": k.startswith("gsk_")}
 
 
 @app.post("/command")
@@ -667,7 +676,7 @@ def handle(cmd: Command):
         return out("error", "I didn't hear anything. Try again.")
     p = rule_parse(text)
     source = "rules"
-    if p is None and llm:
+    if p is None and groq_key():
         try:
             p, source = llm_parse(text), "llm"
         except Exception as e:
@@ -704,7 +713,7 @@ def ask(a: Ask):
     hi = re.search(r"[\u0900-\u097F]", text) is not None
     if not text:
         return {"intent": "chat", "speak": "कुछ पूछिए" if hi else "Please ask something", "action": "none", "url": None}
-    if not llm:
+    if not groq_key():
         msg = ("AI जवाब के लिए अभी कुंजी नहीं लगी है। गूगल पर ढूंढ रही हूं।" if hi
                else "The AI key isn't set up yet, so I'm searching Google for you.")
         return {"intent": "search", "speak": msg, "action": "open_url",
@@ -715,11 +724,13 @@ def ask(a: Ask):
             msgs.append({"role": h["role"], "content": h["content"][:800]})
     msgs.append({"role": "user", "content": text})
     try:
-        res = llm.chat.completions.create(model=MODEL, temperature=0.4, max_tokens=220, messages=msgs, timeout=10)
-        reply = res.choices[0].message.content.strip()
+        reply = groq_chat(msgs, temperature=0.4, max_tokens=220, timeout=12).strip()
     except Exception as e:
         print("ask failed:", e)
-        reply = "माफ़ कीजिए, अभी जवाब नहीं दे पाई। फिर से पूछिए।" if hi else "Sorry, I couldn't answer right now. Please ask again."
+        if "401" in str(e):
+            reply = "AI की कुंजी गलत है। नई कुंजी लगाइए।" if hi else "The AI key is invalid. Please set a new key."
+        else:
+            reply = "माफ़ कीजिए, अभी जवाब नहीं दे पाई। फिर से पूछिए।" if hi else "Sorry, I couldn't answer right now. Please ask again."
     print(f"[ask] {text!r} -> {reply[:80]!r}")
     return {"intent": "chat", "speak": reply, "action": "none", "url": None, "data": None}
 
@@ -762,7 +773,7 @@ def summarize(d: Doc):
     chat_q = ("इस डॉक्यूमेंट को आसान हिंदी में समझाइए और बताइए मुझे क्या करना चाहिए:\n\n" if hi
               else "Explain this document simply and tell me what I should do:\n\n") + text[:1500]
     link = "https://chatgpt.com/?q=" + q(chat_q)
-    if not llm:
+    if not groq_key():
         preview = text[:300]
         msg = (f"AI कुंजी नहीं लगी है, इसलिए पूरा नहीं समझा पाई। शुरुआत में लिखा है: {preview}" if hi
                else f"The AI key isn't set up, so I can't explain it fully. It starts with: {preview}")
@@ -770,8 +781,7 @@ def summarize(d: Doc):
     try:
         msgs = [{"role": "system", "content": DOC_SYSTEM.format(lang="simple Hindi in Devanagari" if hi else "simple English")},
                 {"role": "user", "content": (d.question + "\n\n" if d.question else "") + "Document:\n" + text}]
-        res = llm.chat.completions.create(model=MODEL, temperature=0.2, max_tokens=350, messages=msgs, timeout=20)
-        reply = res.choices[0].message.content.strip()
+        reply = groq_chat(msgs, temperature=0.2, max_tokens=350, timeout=25).strip()
     except Exception as e:
         print("summarize failed:", e)
         reply = "अभी समझा नहीं पाई। ChatGPT वाला बटन दबाइए।" if hi else "I couldn't explain it right now. Tap the ChatGPT button."
@@ -823,1893 +833,146 @@ def favicon():
 
 
 # ---------------- Backup frontend (served at "/") ----------------
-PAGE = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8"/>
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover"/>
-<meta name="theme-color" content="#effdf4"/>
-<meta name="mobile-web-app-capable" content="yes"/>
-<title>Vaani — Bolo. Ho Gaya.</title>
-<link rel="manifest" href="/manifest.webmanifest"/>
-<link rel="icon" href="/icon-192.png"/>
-<link rel="apple-touch-icon" href="/icon-192.png"/>
-<link rel="preconnect" href="https://fonts.googleapis.com"/>
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin/>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Plus+Jakarta+Sans:wght@500;600;700&family=Tiro+Devanagari+Hindi&display=swap" rel="stylesheet"/>
-<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@24..48,100..700,0..1,-50..200" rel="stylesheet"/>
-<script src="https://cdn.tailwindcss.com"></script>
-<script id="tailwind-config">
-tailwind.config = {
-  darkMode: "class",
-  theme: {
-    extend: {
-      colors: {
-        "secondary": "#256958",
-        "surface-dim": "#cfddd5",
-        "secondary-fixed": "#adf0da",
-        "outline-variant": "#bdc9c3",
-        "on-secondary-fixed": "#002018",
-        "on-primary-container": "#f4fff9",
-        "tertiary": "#48642d",
-        "secondary-container": "#aaedd7",
-        "tertiary-container": "#607d43",
-        "inverse-primary": "#74d8bd",
-        "primary-fixed-dim": "#74d8bd",
-        "inverse-surface": "#27332e",
-        "surface": "#effdf4",
-        "on-primary": "#ffffff",
-        "on-primary-fixed-variant": "#005141",
-        "on-tertiary-container": "#f9ffeb",
-        "on-primary-fixed": "#002019",
-        "surface-bright": "#effdf4",
-        "on-secondary": "#ffffff",
-        "on-surface": "#121e19",
-        "error": "#ba1a1a",
-        "primary-fixed": "#91f5d8",
-        "on-error": "#ffffff",
-        "on-tertiary-fixed": "#0d2000",
-        "surface-container-high": "#deebe3",
-        "surface-tint": "#006b57",
-        "on-secondary-fixed-variant": "#005140",
-        "surface-container": "#e3f1e9",
-        "on-tertiary": "#ffffff",
-        "tertiary-fixed": "#cbeda8",
-        "surface-container-low": "#e9f7ef",
-        "on-surface-variant": "#3e4945",
-        "primary-container": "#05846c",
-        "on-tertiary-fixed-variant": "#334e1a",
-        "error-container": "#ffdad6",
-        "inverse-on-surface": "#e6f4ec",
-        "on-error-container": "#93000a",
-        "tertiary-fixed-dim": "#b0d18e",
-        "on-secondary-container": "#2b6e5c",
-        "outline": "#6e7a75",
-        "background": "#effdf4",
-        "secondary-fixed-dim": "#91d4be",
-        "on-background": "#121e19",
-        "primary": "#006855",
-        "surface-variant": "#d8e6de",
-        "surface-container-highest": "#d8e6de",
-        "surface-container-lowest": "#ffffff"
-      },
-      borderRadius: { "DEFAULT": "0.25rem", "lg": "0.5rem", "xl": "0.75rem", "full": "9999px" },
-      spacing: {
-        "gutter": "1.5rem", "margin-mobile": "1.25rem", "space-2xl": "4.5rem",
-        "space-xl": "3rem", "space-sm": "0.75rem", "space-md": "1.25rem",
-        "margin": "3rem", "space-lg": "2rem", "space-xs": "0.5rem", "gutter-mobile": "1rem"
-      },
-      fontFamily: {
-        "label-lg": ["Inter", "sans-serif"],
-        "body-md": ["Inter", "sans-serif"],
-        "headline-md-mobile": ["Plus Jakarta Sans", "sans-serif"],
-        "label-md": ["Inter", "sans-serif"],
-        "display-lg-mobile": ["Plus Jakarta Sans", "sans-serif"],
-        "display-lg": ["Plus Jakarta Sans", "sans-serif"],
-        "headline-lg": ["Plus Jakarta Sans", "sans-serif"],
-        "headline-md": ["Plus Jakarta Sans", "sans-serif"],
-        "body-xl": ["Inter", "sans-serif"],
-        "voice-prompt": ["Plus Jakarta Sans", "sans-serif"],
-        "body-lg": ["Inter", "sans-serif"],
-        "headline-lg-mobile": ["Plus Jakarta Sans", "sans-serif"]
-      },
-      fontSize: {
-        "label-lg": ["18px", { lineHeight: "24px", letterSpacing: "0.01em", fontWeight: "600" }],
-        "body-md": ["17px", { lineHeight: "26px", fontWeight: "400" }],
-        "headline-md-mobile": ["22px", { lineHeight: "30px", fontWeight: "600" }],
-        "label-md": ["15px", { lineHeight: "22px", fontWeight: "500" }],
-        "display-lg-mobile": ["34px", { lineHeight: "42px", letterSpacing: "-0.01em", fontWeight: "700" }],
-        "display-lg": ["48px", { lineHeight: "58px", letterSpacing: "-0.02em", fontWeight: "700" }],
-        "headline-lg": ["36px", { lineHeight: "46px", letterSpacing: "-0.01em", fontWeight: "600" }],
-        "headline-md": ["28px", { lineHeight: "38px", fontWeight: "600" }],
-        "body-xl": ["22px", { lineHeight: "34px", fontWeight: "400" }],
-        "voice-prompt": ["24px", { lineHeight: "34px", letterSpacing: "-0.01em", fontWeight: "500" }],
-        "body-lg": ["19px", { lineHeight: "30px", fontWeight: "400" }],
-        "headline-lg-mobile": ["26px", { lineHeight: "34px", fontWeight: "600" }]
-      }
-    }
-  }
-};
-</script>
+PAGE = r"""<!doctype html><html lang="hi"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#F7F3EC"><title>Vaani</title>
+<link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icon-192.png"><link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Mukta:wght@300;400;600&family=Tiro+Devanagari+Hindi&display=swap" rel="stylesheet">
 <style>
-@layer base {
-  html, body { margin: 0; padding: 0; width: 100%; overflow-x: hidden; }
-  body { overscroll-behavior-y: none; background: #effdf4; color: #121e19; }
-}
-.pb-safe { padding-bottom: env(safe-area-inset-bottom, 0px); }
-.pt-safe { padding-top: env(safe-area-inset-top, 0px); }
-::-webkit-scrollbar { display: none; }
-.material-symbols-outlined { font-variation-settings: 'OPSZ' 24, 'wght' 400, 'FILL' 0, 'GRAD' 0; }
-body.high-contrast { --hc-border: 2px solid #103F35; }
-body.high-contrast .bg-surface-container-lowest,
-body.high-contrast .bg-surface-container-low,
-body.high-contrast .bg-surface-container { border: 2px solid #145C4B !important; }
-body.high-contrast .text-on-surface-variant { color: #121e19 !important; font-weight: 500; }
-body.extra-large-text { font-size: 120%; }
-body.extra-large-text #hero-title { font-size: clamp(36px, 5vw, 56px); line-height: 1.2; }
-body.extra-large-text #micMainLabel { font-size: 32px; }
-body.extra-large-text #activeStateFeedback p { font-size: 26px; line-height: 1.45; }
-@keyframes wavePulse { 0%, 100% { transform: scaleY(0.45); } 50% { transform: scaleY(1.15); } }
-.wave-anim span { animation: wavePulse 0.85s ease-in-out infinite; transform-origin: center; }
-.wave-anim span:nth-child(2) { animation-delay: 0.12s; }
-.wave-anim span:nth-child(3) { animation-delay: 0.24s; }
-.wave-anim span:nth-child(4) { animation-delay: 0.36s; }
-.wave-anim span:nth-child(5) { animation-delay: 0.48s; }
-</style>
-</head>
-<body class="bg-surface text-on-surface antialiased min-h-screen flex flex-col font-body-md selection:bg-secondary-fixed">
-
-<!-- Hidden PDF file input & PWA Install Banner -->
-<input type="file" id="pdfFileInput" accept="application/pdf,.pdf" hidden/>
-<button id="installBtn" class="hidden fixed left-1/2 -translate-x-1/2 top-24 z-50 min-h-[44px] px-5 py-2 rounded-full bg-primary text-on-primary font-label-md font-semibold shadow-lg items-center gap-2 hover:bg-primary-container transition-colors" type="button">
-  <span class="material-symbols-outlined text-[20px]">install_mobile</span>
-  <span id="installLabel">Add to Home screen</span>
-</button>
-
-<!-- TOP HEADER (Desktop + Mobile responsive) -->
-<header class="fixed top-0 left-0 right-0 z-50 pt-safe bg-surface/95 backdrop-blur-xl shadow-[0_1px_8px_rgba(0,0,0,0.04)]">
-  <div class="h-20 max-w-7xl mx-auto px-5 md:px-6 lg:px-12 flex items-center justify-between gap-3">
-    <!-- Brand -->
-    <a href="#home" onclick="navigateTo('home');return false;" class="flex flex-col md:flex-row md:items-baseline md:gap-3 select-none hover:opacity-95 transition-opacity">
-      <span class="font-headline-lg-mobile md:font-headline-md text-[26px] md:text-[28px] leading-tight tracking-tight text-primary font-bold">Vaani</span>
-      <span class="font-label-md text-[14px] md:text-[15px] text-on-surface-variant font-medium tracking-wide">Bolo. Ho Gaya.</span>
-    </a>
-
-    <!-- Desktop Navigation -->
-    <nav class="hidden md:flex items-center gap-2 lg:gap-4" aria-label="Primary Navigation">
-      <a href="#home" id="nav-desk-home" onclick="navigateTo('home');return false;" class="nav-desk-link min-h-[48px] px-5 py-2.5 rounded-full font-label-lg text-[18px] transition-colors flex items-center justify-center bg-surface-container-high text-on-surface font-semibold">Home</a>
-      <a href="#settings" id="nav-desk-settings" onclick="navigateTo('settings');return false;" class="nav-desk-link min-h-[48px] px-5 py-2.5 rounded-full font-label-lg text-[18px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors flex items-center justify-center">Settings</a>
-      <a href="#help" id="nav-desk-help" onclick="navigateTo('help');return false;" class="nav-desk-link min-h-[48px] px-5 py-2.5 rounded-full font-label-lg text-[18px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors flex items-center justify-center">Help &amp; Support</a>
-    </nav>
-
-    <!-- Language Selector -->
-    <div class="flex items-center">
-      <div class="relative inline-flex items-center min-h-[48px] px-3.5 md:px-4 py-1.5 bg-surface-container md:bg-surface-container-low rounded-full hover:bg-surface-container transition-colors">
-        <span aria-hidden="true" class="material-symbols-outlined text-primary mr-1.5 md:mr-2 select-none text-[22px]">language</span>
-        <select id="headerLangSelect" aria-label="Select display and voice language" class="bg-transparent font-label-md text-[15px] text-on-surface font-semibold cursor-pointer focus:outline-none appearance-none pr-6">
-          <option value="en">English</option>
-          <option value="hi">हिन्दी (Hindi)</option>
-          <option value="hng">Hinglish</option>
-        </select>
-        <span aria-hidden="true" class="material-symbols-outlined absolute right-2.5 pointer-events-none text-on-surface-variant text-[18px]">expand_more</span>
-      </div>
-    </div>
-  </div>
-</header>
-
-<!-- MAIN CONTENT -->
-<main class="w-full flex-1 pt-20 pb-24 md:pb-8 bg-surface">
-  <div class="max-w-7xl mx-auto px-5 md:px-6 lg:px-12 py-5 md:py-8 min-h-[calc(100vh-5rem-4.5rem)]">
-
-    <!-- ==================== VIEW 1: HOME ==================== -->
-    <div id="view-home" class="app-view flex flex-col w-full relative">
-
-      <!-- Desktop Interactive Flow & Mode Bar -->
-      <div class="hidden md:flex w-full max-w-4xl mx-auto mb-6 px-4 py-3 bg-surface-container rounded-2xl flex-wrap items-center justify-between gap-3 shadow-sm">
-        <div class="flex items-center gap-2">
-          <span aria-hidden="true" class="material-symbols-outlined text-primary text-[20px]">tune</span>
-          <span class="font-label-md text-[15px] text-on-surface font-semibold tracking-wide">Interactive Voice &amp; Context Flow:</span>
-        </div>
-        <div class="flex items-center gap-2 flex-wrap">
-          <div class="relative inline-flex items-center bg-surface rounded-full px-3 py-1.5 shadow-sm">
-            <span class="text-on-surface-variant text-[13px] font-medium mr-2 font-label-md">State:</span>
-            <select id="stateSelectorDesk" aria-label="Voice state" class="bg-transparent font-label-md text-[14px] text-primary font-semibold focus:outline-none cursor-pointer pr-5">
-              <option value="idle">1. IDLE (Tap to Speak)</option>
-              <option value="listening">2. LISTENING (Audio Waveform)</option>
-              <option value="processing">3. PROCESSING (Interpreting)</option>
-              <option value="speaking">4. SPEAKING (Voicing response)</option>
-              <option value="success">5. SUCCESS (Task Completed)</option>
-              <option value="error">6. ERROR (Gentle Guidance)</option>
-            </select>
-            <span class="material-symbols-outlined absolute right-2 pointer-events-none text-primary text-[18px]">expand_more</span>
-          </div>
-          <button id="aiModeBtnDesk" onclick="toggleAiMode()" type="button" class="inline-flex items-center gap-1.5 bg-surface hover:bg-surface-container-low text-on-surface rounded-full px-3.5 py-1.5 shadow-sm font-label-md text-[14px] font-semibold transition-colors cursor-pointer">
-            <span class="material-symbols-outlined text-[18px] text-primary">auto_awesome</span>
-            <span class="ai-mode-label">AI Mode: Off</span>
-          </button>
-          <button onclick="triggerPdfPicker()" type="button" class="inline-flex items-center gap-1.5 bg-surface hover:bg-surface-container-low text-on-surface rounded-full px-3.5 py-1.5 shadow-sm font-label-md text-[14px] font-semibold transition-colors cursor-pointer">
-            <span class="material-symbols-outlined text-[18px] text-secondary">description</span>
-            <span>Read PDF</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Mobile Compact Status & Mode Pill Bar -->
-      <div class="flex md:hidden w-full items-center justify-between bg-surface-container rounded-full px-3 py-1.5 mb-5 shadow-sm">
-        <div class="flex items-center gap-2 pl-1">
-          <span id="state-dot-mob" class="inline-block w-2.5 h-2.5 rounded-full bg-primary"></span>
-          <span id="current-state-label-mob" class="font-label-md text-[14px] text-on-surface font-semibold">Mode: Idle</span>
-        </div>
-        <div class="flex items-center gap-1.5">
-          <button id="aiModeBtnMob" onclick="toggleAiMode()" type="button" class="flex items-center gap-1 bg-surface-container-lowest px-3 py-1 rounded-full shadow-sm text-primary font-label-md text-[13px] font-semibold">
-            <span class="material-symbols-outlined text-[16px]">auto_awesome</span>
-            <span class="ai-mode-label-short">AI</span>
-          </button>
-          <button onclick="triggerPdfPicker()" type="button" class="flex items-center gap-1 bg-surface-container-lowest px-2.5 py-1 rounded-full shadow-sm text-secondary font-label-md text-[13px] font-semibold">
-            <span class="material-symbols-outlined text-[16px]">description</span>
-            <span>PDF</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Main Focal Stage (780px max width) -->
-      <div class="w-full max-w-[780px] mx-auto flex flex-col items-center">
-
-        <!-- 1. Welcome Headline -->
-        <section class="text-center pt-1 md:pt-2 pb-4 md:pb-6 px-2">
-          <h1 id="hero-title" class="font-headline-lg-mobile md:font-display-lg text-[26px] md:text-[48px] leading-[34px] md:leading-[58px] text-on-surface md:text-primary tracking-tight font-bold mb-2">
-            Hello! How can I help you?
-          </h1>
-          <p id="hero-subtitle" class="font-body-lg md:font-body-xl text-[19px] md:text-[22px] text-on-surface-variant max-w-[300px] md:max-w-none mx-auto">
-            Just speak naturally. I've got it.
-          </p>
-        </section>
-
-        <!-- 2. Central Microphone & Concentric Rings -->
-        <section aria-label="Voice Activation Interface" class="relative w-full py-4 md:py-8 flex flex-col items-center justify-center">
-          <div class="relative flex items-center justify-center w-52 h-52 md:w-[300px] md:h-[300px]">
-            <!-- Outer Concentric Ring -->
-            <div id="ring-outer" class="absolute w-48 h-48 md:w-[280px] md:h-[280px] rounded-full bg-secondary-fixed/40 transition-all duration-700 pointer-events-none"></div>
-            <!-- Mid Ring (Desktop) -->
-            <div id="ring-mid" class="hidden md:block absolute w-[220px] h-[220px] rounded-full bg-surface-container-high opacity-70 transition-all duration-500 pointer-events-none"></div>
-            <!-- Inner Ring -->
-            <div id="ring-inner" class="absolute w-36 h-36 md:w-[160px] md:h-[160px] rounded-full bg-secondary-fixed-dim/50 md:bg-secondary-container opacity-90 transition-all duration-300 pointer-events-none"></div>
-
-            <!-- Desktop Overlay Visualizer Bars -->
-            <div id="wave-bars-desk" class="hidden absolute z-20 items-center justify-center gap-1.5 h-14 pointer-events-none wave-anim">
-              <span class="w-1.5 h-6 bg-primary-fixed-dim rounded-full"></span>
-              <span class="w-1.5 h-11 bg-primary rounded-full"></span>
-              <span class="w-1.5 h-14 bg-tertiary-fixed rounded-full"></span>
-              <span class="w-1.5 h-9 bg-primary rounded-full"></span>
-              <span class="w-1.5 h-5 bg-primary-fixed-dim rounded-full"></span>
-            </div>
-
-            <!-- Tactile Core Mic Button (112px mobile / 120px desktop) -->
-            <button id="micBtn" onclick="toggleMic()" aria-label="Tap to speak" type="button" class="relative z-30 w-28 h-28 md:w-[120px] md:h-[120px] rounded-full bg-gradient-to-b from-[#145C4B] to-[#168A72] md:bg-gradient-to-br md:from-primary md:to-primary-container text-on-primary flex items-center justify-center shadow-xl hover:scale-105 active:scale-95 transition-all duration-200 cursor-pointer focus:outline-none focus:ring-4 focus:ring-secondary-fixed">
-              <span id="micIcon" aria-hidden="true" class="material-symbols-outlined text-[52px] md:text-[48px] select-none" style="font-variation-settings: 'FILL' 1;">mic</span>
-            </button>
-          </div>
-
-          <!-- Mobile Waveform Visualizer (below mic ring) -->
-          <div id="wave-bars-mob" class="h-6 flex md:hidden items-center justify-center gap-1.5 mt-2 mb-1 opacity-0 transition-opacity duration-300 wave-anim">
-            <span class="w-1.5 h-3 bg-primary rounded-full"></span>
-            <span class="w-1.5 h-6 bg-primary-container rounded-full"></span>
-            <span class="w-1.5 h-4 bg-tertiary-fixed-dim rounded-full"></span>
-            <span class="w-1.5 h-7 bg-primary rounded-full"></span>
-            <span class="w-1.5 h-3 bg-primary-container rounded-full"></span>
-          </div>
-
-          <!-- Mic Labels -->
-          <div class="text-center mt-2 md:mt-3 flex flex-col items-center">
-            <span id="micMainLabel" class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-on-surface md:text-primary font-bold tracking-tight">
-              Tap to Speak
-            </span>
-            <span id="micSubLabel" class="font-body-md text-[17px] text-on-surface-variant mt-1">
-              Speak in your own words
-            </span>
-          </div>
-
-          <!-- Universal Stop / Cancel Pill (Active states) -->
-          <div id="cancel-pill-container" class="mt-4 hidden">
-            <button onclick="cancelVoiceFlow()" type="button" class="min-h-[48px] px-6 py-2 rounded-full bg-surface-container-high hover:bg-surface-container-highest text-on-primary-fixed-variant font-label-lg text-[17px] font-semibold flex items-center gap-2 transition-colors cursor-pointer">
-              <span class="material-symbols-outlined text-[20px]">close</span>
-              <span id="cancelBtnLabel">Ruko / Cancel</span>
-            </button>
-          </div>
-
-          <!-- Live Voice State Feedback Card -->
-          <div id="activeStateFeedback" class="hidden mt-6 w-full max-w-lg bg-surface-container-lowest p-5 md:p-6 rounded-2xl shadow-md border border-[#E3E9E1] transition-all"></div>
-        </section>
-
-        <!-- 3. Suggested Speech Chips ("Try saying") -->
-        <section aria-label="Suggested Requests" class="w-full py-4 flex flex-col items-center">
-          <div class="flex items-center gap-2 mb-3 md:mb-4 self-start md:self-center px-1">
-            <span aria-hidden="true" class="material-symbols-outlined text-primary text-[20px]">lightbulb</span>
-            <span id="trySayingTitle" class="font-label-md text-[15px] text-on-surface-variant font-semibold uppercase tracking-wider">Try saying</span>
-          </div>
-          <div class="flex flex-col md:flex-row md:flex-wrap justify-center gap-2.5 md:gap-3 w-full md:px-2">
-            <button onclick="runPromptChip('Play Hanuman Chalisa')" type="button" class="group w-full md:w-auto min-h-[56px] px-4 md:px-6 py-3 rounded-full bg-surface-container-lowest hover:bg-surface-container text-on-surface shadow-sm hover:shadow-md border border-[#E3E9E1]/60 transition-all flex items-center justify-between md:justify-start gap-3 cursor-pointer">
-              <span class="flex items-center gap-3">
-                <span class="w-9 h-9 md:w-8 md:h-8 rounded-full bg-secondary-fixed/50 md:bg-surface-container-high flex items-center justify-center text-primary group-hover:scale-110 transition-transform">
-                  <span class="material-symbols-outlined text-[20px]">music_note</span>
-                </span>
-                <span id="chip1Label" class="font-label-lg text-[18px] font-semibold text-left">“Play Hanuman Chalisa”</span>
-              </span>
-              <span class="material-symbols-outlined text-on-surface-variant text-[20px] md:hidden">mic</span>
-            </button>
-
-            <button onclick="runPromptChip('Call my son')" type="button" class="group w-full md:w-auto min-h-[56px] px-4 md:px-6 py-3 rounded-full bg-surface-container-lowest hover:bg-surface-container text-on-surface shadow-sm hover:shadow-md border border-[#E3E9E1]/60 transition-all flex items-center justify-between md:justify-start gap-3 cursor-pointer">
-              <span class="flex items-center gap-3">
-                <span class="w-9 h-9 md:w-8 md:h-8 rounded-full bg-secondary-fixed/50 md:bg-surface-container-high flex items-center justify-center text-primary group-hover:scale-110 transition-transform">
-                  <span class="material-symbols-outlined text-[20px]">call</span>
-                </span>
-                <span id="chip2Label" class="font-label-lg text-[18px] font-semibold text-left">“Call my son”</span>
-              </span>
-              <span class="material-symbols-outlined text-on-surface-variant text-[20px] md:hidden">mic</span>
-            </button>
-
-            <button onclick="runPromptChip('Show directions to nearest hospital')" type="button" class="group w-full md:w-auto min-h-[56px] px-4 md:px-6 py-3 rounded-full bg-surface-container-lowest hover:bg-surface-container text-on-surface shadow-sm hover:shadow-md border border-[#E3E9E1]/60 transition-all flex items-center justify-between md:justify-start gap-3 cursor-pointer">
-              <span class="flex items-center gap-3">
-                <span class="w-9 h-9 md:w-8 md:h-8 rounded-full bg-secondary-fixed/50 md:bg-surface-container-high flex items-center justify-center text-primary group-hover:scale-110 transition-transform">
-                  <span class="material-symbols-outlined text-[20px]">location_on</span>
-                </span>
-                <span id="chip3Label" class="font-label-lg text-[18px] font-semibold text-left">“Show directions”</span>
-              </span>
-              <span class="material-symbols-outlined text-on-surface-variant text-[20px] md:hidden">mic</span>
-            </button>
-          </div>
-        </section>
-
-        <!-- 4. Active Context Result Stage -->
-        <section id="actionResultContainer" aria-label="Action Result Display" class="w-full mt-6 mb-6 md:mb-12">
-          <div class="hidden md:flex items-center justify-between px-2 mb-3">
-            <div class="flex items-center gap-2">
-              <span class="material-symbols-outlined text-secondary text-[22px]">task_alt</span>
-              <h2 class="font-headline-md text-[28px] text-on-surface font-bold tracking-tight">Active Result</h2>
-            </div>
-            <span class="font-label-md text-[15px] bg-secondary-fixed text-on-secondary-fixed px-3 py-1 rounded-full font-semibold">Live Context Card</span>
-          </div>
-
-          <!-- Dynamic Action Card Panel -->
-          <div id="dynamicResultCard" class="w-full bg-surface-container-lowest rounded-2xl md:rounded-3xl p-5 md:p-8 shadow-md border border-[#E3E9E1]">
-            <!-- Default YouTube Preview Card (replaced dynamically on real commands) -->
-            <div class="flex flex-col gap-5 md:gap-6">
-              <div class="flex flex-wrap items-center justify-between gap-3">
-                <div class="flex items-center gap-3">
-                  <span class="w-11 h-11 md:w-12 md:h-12 rounded-2xl bg-error-container text-error flex items-center justify-center">
-                    <span class="material-symbols-outlined text-[26px] md:text-[28px]">play_circle</span>
-                  </span>
-                  <div>
-                    <span class="font-label-md text-[14px] md:text-[15px] text-on-surface-variant font-medium">Example Action • YouTube</span>
-                    <div class="flex items-center gap-2 mt-0.5">
-                      <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-bold">Shri Hanuman Chalisa</h3>
-                      <span class="material-symbols-outlined text-primary text-[20px]" title="Verified">verified</span>
-                    </div>
-                  </div>
-                </div>
-                <span class="font-label-md text-[14px] bg-surface-container px-3 py-1.5 rounded-full text-secondary font-semibold">Tap mic or chip above</span>
-              </div>
-              <div class="relative w-full h-44 md:h-48 bg-gradient-to-br from-[#145C4B] via-[#05846c] to-[#48642d] rounded-2xl overflow-hidden flex items-center justify-center">
-                <div class="absolute inset-0 bg-gradient-to-t from-inverse-surface/75 via-transparent to-transparent"></div>
-                <button onclick="runPromptChip('Play Hanuman Chalisa')" aria-label="Try Hanuman Chalisa command" type="button" class="relative z-10 w-16 h-16 rounded-full bg-on-primary text-primary flex items-center justify-center shadow-lg hover:scale-110 transition-transform cursor-pointer">
-                  <span class="material-symbols-outlined text-[36px]" style="font-variation-settings: 'FILL' 1;">play_arrow</span>
-                </button>
-                <div class="absolute bottom-4 left-4 right-4 text-on-primary flex justify-between items-end">
-                  <div>
-                    <p class="font-headline-md-mobile md:font-headline-md font-bold">Shri Hanuman Chalisa</p>
-                    <p class="font-label-md text-[14px] opacity-90">Voice shortcut ready</p>
-                  </div>
-                  <span class="font-label-md text-[14px] bg-inverse-surface/60 px-2.5 py-1 rounded">YouTube</span>
-                </div>
-              </div>
-              <div class="flex flex-col sm:flex-row gap-3 pt-1">
-                <a href="https://www.youtube.com/results?search_query=Hanuman+Chalisa" target="_blank" rel="noopener noreferrer" class="min-h-[56px] flex-1 bg-primary hover:bg-primary-container text-on-primary rounded-full md:rounded-2xl font-label-lg text-[18px] font-bold flex items-center justify-center gap-2 shadow-sm transition-colors">
-                  <span class="material-symbols-outlined text-[24px]">open_in_new</span>
-                  <span>Open YouTube</span>
-                </a>
-                <button onclick="resetVoiceFlow()" type="button" class="min-h-[52px] md:min-h-[56px] px-6 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-full md:rounded-2xl font-label-lg text-[18px] font-semibold transition-colors cursor-pointer">
-                  Done
-                </button>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Mobile Reassurance Footer Pill -->
-        <div class="flex md:hidden items-center justify-center gap-2 text-on-surface-variant py-2">
-          <span class="material-symbols-outlined text-[18px] text-primary">security</span>
-          <span class="font-label-md text-[15px]">Always private, simple &amp; hands-free</span>
-        </div>
-      </div>
-    </div>
-
-    <!-- ==================== VIEW 2: SETTINGS ==================== -->
-    <div id="view-settings" class="app-view hidden flex-col w-full">
-      <div class="w-full max-w-3xl mx-auto flex flex-col gap-8 md:gap-10 pb-8">
-        <!-- Page Header -->
-        <div class="flex flex-col gap-2 pt-1 md:pt-2">
-          <div class="flex items-center gap-2.5">
-            <span class="inline-flex items-center justify-center w-9 h-9 md:w-10 md:h-10 rounded-full bg-secondary-container text-secondary">
-              <span aria-hidden="true" class="material-symbols-outlined text-[22px] md:text-[24px]">tune</span>
-            </span>
-            <span class="font-label-md md:font-label-lg tracking-wider uppercase text-secondary font-semibold">Preferences</span>
-          </div>
-          <h1 class="font-headline-lg-mobile md:font-headline-lg text-[26px] md:text-[36px] text-on-surface font-semibold tracking-tight">Settings</h1>
-          <p class="font-body-md md:font-body-xl text-[17px] md:text-[22px] text-on-surface-variant leading-relaxed">
-            Customize how Vaani sounds and responds to you. Changes save automatically.
-          </p>
-        </div>
-
-        <!-- SECTION 1: VOICE SETTINGS -->
-        <section class="bg-surface-container-lowest rounded-2xl shadow-sm border border-[#E3E9E1] p-5 sm:p-8 flex flex-col gap-6 md:gap-8">
-          <div class="flex items-start gap-4">
-            <div class="w-11 h-11 md:w-12 md:h-12 rounded-full bg-surface-container flex items-center justify-center shrink-0 text-primary">
-              <span aria-hidden="true" class="material-symbols-outlined text-[26px] md:text-[28px]">record_voice_over</span>
-            </div>
-            <div class="flex flex-col">
-              <h2 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-semibold">1. Voice Settings</h2>
-              <p class="font-body-md text-[17px] text-on-surface-variant">Pick the companion voice that feels clearest and easiest to hear.</p>
-            </div>
-          </div>
-
-          <!-- Voice Persona Cards -->
-          <div role="radiogroup" aria-label="Select voice assistant" class="flex flex-col gap-3.5">
-            <label class="voice-opt-card relative flex flex-col sm:flex-row sm:items-center justify-between p-4 md:p-5 rounded-xl cursor-pointer bg-surface-container-low transition-all" data-voice="aditi">
-              <input type="radio" name="voice_choice" value="aditi" checked class="sr-only"/>
-              <div class="flex items-center gap-4 min-w-0">
-                <span class="voice-check w-7 h-7 rounded-full bg-primary flex items-center justify-center text-on-primary shrink-0">
-                  <span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;">check</span>
-                </span>
-                <div class="flex flex-col min-w-0">
-                  <span class="font-label-lg text-[18px] text-on-surface font-semibold">Aditi <span class="ml-1.5 px-2 py-0.5 rounded bg-secondary-container text-on-secondary-container text-[12px] font-bold uppercase">Default</span></span>
-                  <span class="font-body-md text-[16px] text-on-surface-variant">Warm, reassuring &amp; natural cadence</span>
-                </div>
-              </div>
-              <button type="button" onclick="playVoicePreview(event, 'aditi', this)" class="mt-3 sm:mt-0 inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2 rounded-full bg-surface text-primary font-label-md text-[15px] font-semibold hover:bg-surface-container transition-colors shadow-sm self-start sm:self-auto cursor-pointer">
-                <span class="material-symbols-outlined text-[20px] play-icon">volume_up</span>
-                <span class="btn-text">Listen Sample</span>
-              </button>
-            </label>
-
-            <label class="voice-opt-card relative flex flex-col sm:flex-row sm:items-center justify-between p-4 md:p-5 rounded-xl cursor-pointer bg-surface hover:bg-surface-container-low transition-all" data-voice="aarav">
-              <input type="radio" name="voice_choice" value="aarav" class="sr-only"/>
-              <div class="flex items-center gap-4 min-w-0">
-                <span class="voice-check w-7 h-7 rounded-full bg-surface-container-high flex items-center justify-center text-on-surface-variant shrink-0">
-                  <span class="material-symbols-outlined text-[18px] opacity-0" style="font-variation-settings: 'FILL' 1;">check</span>
-                </span>
-                <div class="flex flex-col min-w-0">
-                  <span class="font-label-lg text-[18px] text-on-surface font-semibold">Aarav</span>
-                  <span class="font-body-md text-[16px] text-on-surface-variant">Clear, grounded &amp; deep tone</span>
-                </div>
-              </div>
-              <button type="button" onclick="playVoicePreview(event, 'aarav', this)" class="mt-3 sm:mt-0 inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2 rounded-full bg-surface-container-low text-primary font-label-md text-[15px] font-semibold hover:bg-surface-container transition-colors shadow-sm self-start sm:self-auto cursor-pointer">
-                <span class="material-symbols-outlined text-[20px] play-icon">volume_up</span>
-                <span class="btn-text">Listen Sample</span>
-              </button>
-            </label>
-
-            <label class="voice-opt-card relative flex flex-col sm:flex-row sm:items-center justify-between p-4 md:p-5 rounded-xl cursor-pointer bg-surface hover:bg-surface-container-low transition-all" data-voice="kavita">
-              <input type="radio" name="voice_choice" value="kavita" class="sr-only"/>
-              <div class="flex items-center gap-4 min-w-0">
-                <span class="voice-check w-7 h-7 rounded-full bg-surface-container-high flex items-center justify-center text-on-surface-variant shrink-0">
-                  <span class="material-symbols-outlined text-[18px] opacity-0" style="font-variation-settings: 'FILL' 1;">check</span>
-                </span>
-                <div class="flex flex-col min-w-0">
-                  <span class="font-label-lg text-[18px] text-on-surface font-semibold">Kavita <span class="ml-1.5 px-2 py-0.5 rounded bg-tertiary-fixed text-on-tertiary-fixed-variant text-[12px] font-semibold">Relaxed</span></span>
-                  <span class="font-body-md text-[16px] text-on-surface-variant">Gentle, deliberate &amp; slower speech</span>
-                </div>
-              </div>
-              <button type="button" onclick="playVoicePreview(event, 'kavita', this)" class="mt-3 sm:mt-0 inline-flex items-center justify-center gap-2 min-h-[48px] px-5 py-2 rounded-full bg-surface-container-low text-primary font-label-md text-[15px] font-semibold hover:bg-surface-container transition-colors shadow-sm self-start sm:self-auto cursor-pointer">
-                <span class="material-symbols-outlined text-[20px] play-icon">volume_up</span>
-                <span class="btn-text">Listen Sample</span>
-              </button>
-            </label>
-          </div>
-
-          <!-- Speech Pace (Slider on Desktop + 3 Large Buttons on Mobile) -->
-          <div class="flex flex-col gap-3 pt-2">
-            <div class="flex items-center justify-between">
-              <span class="font-label-lg text-[18px] text-on-surface font-semibold flex items-center gap-2">
-                <span aria-hidden="true" class="material-symbols-outlined text-primary text-[22px]">speed</span>
-                Speech Pace
-              </span>
-              <span id="speed-indicator" class="font-label-md text-[15px] text-primary font-semibold bg-surface-container px-3.5 py-1 rounded-full">1.0x Normal</span>
-            </div>
-            <!-- Desktop Slider -->
-            <div class="hidden md:block relative w-full px-3 py-3 bg-surface-container-low rounded-xl">
-              <input id="speed-slider" type="range" min="0" max="2" step="1" value="1" aria-label="Speech pace slider" class="w-full h-4 bg-surface-container-highest rounded-lg appearance-none cursor-pointer accent-primary focus:outline-none"/>
-              <div class="flex justify-between items-center mt-3 px-1 text-on-surface-variant font-label-md text-[15px] select-none">
-                <span class="cursor-pointer hover:text-primary" onclick="setSpeedIndex(0)">0.75x Gentle</span>
-                <span class="cursor-pointer hover:text-primary font-semibold" onclick="setSpeedIndex(1)">1.0x Normal</span>
-                <span class="cursor-pointer hover:text-primary" onclick="setSpeedIndex(2)">1.25x Brisk</span>
-              </div>
-            </div>
-            <!-- Mobile 3-Segment Large Buttons -->
-            <div class="grid md:hidden grid-cols-3 gap-2 pt-1">
-              <button type="button" id="speed-btn-0" onclick="setSpeedIndex(0)" class="speed-mob-btn min-h-[56px] rounded-lg bg-surface-container text-on-surface flex flex-col items-center justify-center transition-colors">
-                <span class="font-bold text-[18px]">0.75x</span>
-                <span class="text-[12px]">Gentle</span>
-              </button>
-              <button type="button" id="speed-btn-1" onclick="setSpeedIndex(1)" class="speed-mob-btn min-h-[56px] rounded-lg bg-primary text-on-primary flex flex-col items-center justify-center transition-colors font-bold shadow-sm">
-                <span class="font-bold text-[18px]">1.0x</span>
-                <span class="text-[12px]">Normal</span>
-              </button>
-              <button type="button" id="speed-btn-2" onclick="setSpeedIndex(2)" class="speed-mob-btn min-h-[56px] rounded-lg bg-surface-container text-on-surface flex flex-col items-center justify-center transition-colors">
-                <span class="font-bold text-[18px]">1.25x</span>
-                <span class="text-[12px]">Brisk</span>
-              </button>
-            </div>
-          </div>
-
-          <!-- Chime Audio Cues Toggle -->
-          <div class="flex items-center justify-between p-4 md:p-5 bg-surface-container-low rounded-xl gap-4">
-            <div class="flex flex-col min-w-0">
-              <span class="font-label-lg text-[18px] text-on-surface font-semibold">Chime Audio Cues</span>
-              <span class="font-body-md text-[16px] text-on-surface-variant">Play a soft chime when listening begins and completes</span>
-            </div>
-            <button id="toggle-chime" type="button" role="switch" aria-checked="true" aria-label="Toggle chime audio cues" onclick="togglePrefSwitch('chime', this)" class="relative inline-flex h-9 w-16 shrink-0 cursor-pointer rounded-full bg-primary transition-colors duration-200 focus:outline-none shadow-sm">
-              <span class="translate-x-7 pointer-events-none inline-block h-7 w-7 transform rounded-full bg-white shadow-md transition duration-200 mt-1 ml-1"></span>
-            </button>
-          </div>
-        </section>
-
-        <!-- SECTION 2: SPOKEN LANGUAGE -->
-        <section class="bg-surface-container-lowest rounded-2xl shadow-sm border border-[#E3E9E1] p-5 sm:p-8 flex flex-col gap-6 md:gap-8">
-          <div class="flex items-start gap-4">
-            <div class="w-11 h-11 md:w-12 md:h-12 rounded-full bg-surface-container flex items-center justify-center shrink-0 text-primary">
-              <span aria-hidden="true" class="material-symbols-outlined text-[26px] md:text-[28px]">translate</span>
-            </div>
-            <div class="flex flex-col">
-              <h2 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-semibold">2. Spoken Language</h2>
-              <p class="font-body-md text-[17px] text-on-surface-variant">Choose the language in which you feel most comfortable speaking.</p>
-            </div>
-          </div>
-
-          <div role="radiogroup" aria-label="Primary spoken language" class="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-            <label class="lang-opt-card relative flex flex-col justify-between p-5 min-h-[104px] rounded-xl cursor-pointer bg-surface-container-low transition-all" data-lang="en">
-              <input type="radio" name="primary_lang" value="en" checked class="sr-only"/>
-              <div class="flex items-center justify-between w-full">
-                <span class="font-headline-md-mobile md:font-headline-md text-[22px] text-on-surface font-semibold">English</span>
-                <span class="lang-check w-7 h-7 rounded-full bg-primary flex items-center justify-center text-on-primary">
-                  <span class="material-symbols-outlined text-[18px]" style="font-variation-settings: 'FILL' 1;">check</span>
-                </span>
-              </div>
-              <span class="font-body-md text-[16px] text-on-surface-variant mt-2">Everyday clear phrasing</span>
-            </label>
-
-            <label class="lang-opt-card relative flex flex-col justify-between p-5 min-h-[104px] rounded-xl cursor-pointer bg-surface hover:bg-surface-container-low transition-all" data-lang="hi">
-              <input type="radio" name="primary_lang" value="hi" class="sr-only"/>
-              <div class="flex items-center justify-between w-full">
-                <span class="font-headline-md-mobile md:font-headline-md text-[22px] text-on-surface font-semibold">हिन्दी</span>
-                <span class="lang-check w-7 h-7 rounded-full bg-surface-container-high flex items-center justify-center text-on-surface-variant">
-                  <span class="material-symbols-outlined text-[18px] opacity-0" style="font-variation-settings: 'FILL' 1;">check</span>
-                </span>
-              </div>
-              <span class="font-body-md text-[16px] text-on-surface-variant mt-2">सरल और स्पष्ट हिंदी</span>
-            </label>
-
-            <label class="lang-opt-card relative flex flex-col justify-between p-5 min-h-[104px] rounded-xl cursor-pointer bg-surface hover:bg-surface-container-low transition-all" data-lang="hng">
-              <input type="radio" name="primary_lang" value="hng" class="sr-only"/>
-              <div class="flex items-center justify-between w-full">
-                <span class="font-headline-md-mobile md:font-headline-md text-[22px] text-on-surface font-semibold">Hinglish</span>
-                <span class="lang-check w-7 h-7 rounded-full bg-surface-container-high flex items-center justify-center text-on-surface-variant">
-                  <span class="material-symbols-outlined text-[18px] opacity-0" style="font-variation-settings: 'FILL' 1;">check</span>
-                </span>
-              </div>
-              <span class="font-body-md text-[16px] text-on-surface-variant mt-2">Natural mixture of both</span>
-            </label>
-          </div>
-
-          <div class="flex items-center justify-between p-4 md:p-5 bg-surface-container-low rounded-xl gap-4">
-            <div class="flex flex-col min-w-0">
-              <span class="font-label-lg text-[18px] text-on-surface font-semibold">Understand Language Switching</span>
-              <span class="font-body-md text-[16px] text-on-surface-variant">Seamlessly transition when you mix Hindi and English in the same sentence</span>
-            </div>
-            <button id="toggle-lang-mix" type="button" role="switch" aria-checked="true" aria-label="Toggle auto language detection" onclick="togglePrefSwitch('langMix', this)" class="relative inline-flex h-9 w-16 shrink-0 cursor-pointer rounded-full bg-primary transition-colors duration-200 focus:outline-none shadow-sm">
-              <span class="translate-x-7 pointer-events-none inline-block h-7 w-7 transform rounded-full bg-white shadow-md transition duration-200 mt-1 ml-1"></span>
-            </button>
-          </div>
-        </section>
-
-        <!-- SECTION 3: MICROPHONE & PRIVACY -->
-        <section class="bg-surface-container-lowest rounded-2xl shadow-sm border border-[#E3E9E1] p-5 sm:p-8 flex flex-col gap-6">
-          <div class="flex items-start gap-4">
-            <div class="w-11 h-11 md:w-12 md:h-12 rounded-full bg-surface-container flex items-center justify-center shrink-0 text-primary">
-              <span aria-hidden="true" class="material-symbols-outlined text-[26px] md:text-[28px]">security</span>
-            </div>
-            <div class="flex flex-col">
-              <h2 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-semibold">3. Microphone &amp; Privacy</h2>
-              <p class="font-body-md text-[17px] text-on-surface-variant">Your voice stays entirely under your control at all times.</p>
-            </div>
-          </div>
-
-          <div class="p-5 md:p-6 bg-surface-container-low rounded-xl flex items-start gap-4">
-            <div class="w-10 h-10 rounded-full bg-secondary-container text-secondary flex items-center justify-center shrink-0">
-              <span aria-hidden="true" class="material-symbols-outlined text-[24px]" style="font-variation-settings: 'FILL' 1;">verified_user</span>
-            </div>
-            <div class="flex flex-col">
-              <div class="flex flex-wrap items-center gap-2">
-                <span class="font-label-lg text-[18px] text-on-surface font-semibold">Microphone Access</span>
-                <span id="mic-perm-badge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-secondary text-on-primary font-label-md text-[14px] font-semibold">
-                  <span class="w-2 h-2 rounded-full bg-primary-fixed"></span>
-                  Ready on Tap
-                </span>
-              </div>
-              <p class="font-body-md text-[16px] text-on-surface-variant mt-1.5">
-                Vaani only listens when you tap the green microphone button. Never in the background.
-              </p>
-            </div>
-          </div>
-
-          <!-- Test Microphone Tool (Real Web Audio Analyser) -->
-          <div class="p-5 md:p-6 bg-surface rounded-xl flex flex-col gap-4">
-            <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-              <div>
-                <h3 class="font-label-lg text-[18px] text-on-surface font-semibold">Test Your Voice Clarity</h3>
-                <p class="font-body-md text-[16px] text-on-surface-variant">Speak normally to check if your microphone registers clearly.</p>
-              </div>
-              <button id="mic-test-btn" onclick="toggleMicTest()" type="button" class="inline-flex items-center justify-center gap-2 min-h-[56px] px-6 py-3 rounded-full bg-primary text-on-primary font-label-lg text-[17px] font-semibold hover:bg-primary-container transition-colors shadow-sm shrink-0 cursor-pointer">
-                <span id="mic-test-icon" aria-hidden="true" class="material-symbols-outlined text-[24px]">mic</span>
-                <span id="mic-test-label">Test Microphone</span>
-              </button>
-            </div>
-            <div class="bg-surface-container-lowest p-4 rounded-xl flex flex-col gap-2 border border-[#E3E9E1]">
-              <div class="flex items-center justify-between text-on-surface-variant font-label-md text-[14px]">
-                <span class="flex items-center gap-2">
-                  <span id="mic-status-dot" class="w-2.5 h-2.5 rounded-full bg-outline-variant"></span>
-                  <span id="mic-status-text">Sensor idle — Tap ‘Test Microphone’ to check</span>
-                </span>
-                <span id="mic-level-pct" class="font-medium text-primary">0%</span>
-              </div>
-              <div id="visualizer-bars" class="flex items-center gap-2 h-8 w-full pt-1">
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-                <div class="flex-1 h-3 rounded-full bg-surface-container transition-all duration-100 bar"></div>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- SECTION 4: COMFORT & DISPLAY -->
-        <section class="bg-surface-container-lowest rounded-2xl shadow-sm border border-[#E3E9E1] p-5 sm:p-8 flex flex-col gap-6">
-          <div class="flex items-start gap-4">
-            <div class="w-11 h-11 md:w-12 md:h-12 rounded-full bg-surface-container flex items-center justify-center shrink-0 text-primary">
-              <span aria-hidden="true" class="material-symbols-outlined text-[26px] md:text-[28px]">accessibility_new</span>
-            </div>
-            <div class="flex flex-col">
-              <h2 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-semibold">4. Comfort &amp; Display</h2>
-              <p class="font-body-md text-[17px] text-on-surface-variant">Adjust visual weight and text readability to suit your eyes.</p>
-            </div>
-          </div>
-
-          <div class="flex flex-col gap-3.5">
-            <div class="flex items-center justify-between p-4 md:p-5 bg-surface-container-low rounded-xl gap-4">
-              <div class="flex flex-col min-w-0">
-                <span class="font-label-lg text-[18px] text-on-surface font-semibold flex flex-wrap items-center gap-2">
-                  High Contrast Vision
-                  <span class="inline-flex px-2 py-0.5 rounded text-[12px] bg-secondary-container text-secondary font-medium">WCAG AAA</span>
-                </span>
-                <span class="font-body-md text-[16px] text-on-surface-variant">Sharpens borders and intensifies text boldness for maximum legibility</span>
-              </div>
-              <button id="toggle-contrast" type="button" role="switch" aria-checked="false" aria-label="Toggle high contrast vision" onclick="togglePrefSwitch('highContrast', this)" class="relative inline-flex h-9 w-16 shrink-0 cursor-pointer rounded-full bg-surface-dim transition-colors duration-200 focus:outline-none">
-                <span class="translate-x-1 pointer-events-none inline-block h-7 w-7 transform rounded-full bg-white shadow-md transition duration-200 mt-1"></span>
-              </button>
-            </div>
-
-            <div class="flex items-center justify-between p-4 md:p-5 bg-surface-container-low rounded-xl gap-4">
-              <div class="flex flex-col min-w-0">
-                <span class="font-label-lg text-[18px] text-on-surface font-semibold">Extra Large Text</span>
-                <span class="font-body-md text-[16px] text-on-surface-variant">Scales up dialogue questions and responses by an additional 20%</span>
-              </div>
-              <button id="toggle-large-text" type="button" role="switch" aria-checked="false" aria-label="Toggle extra large text size" onclick="togglePrefSwitch('largeText', this)" class="relative inline-flex h-9 w-16 shrink-0 cursor-pointer rounded-full bg-surface-dim transition-colors duration-200 focus:outline-none">
-                <span class="translate-x-1 pointer-events-none inline-block h-7 w-7 transform rounded-full bg-white shadow-md transition duration-200 mt-1"></span>
-              </button>
-            </div>
-          </div>
-
-          <div class="p-5 md:p-6 bg-surface rounded-xl flex flex-col gap-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-3">
-                <span class="font-label-lg text-[18px] text-primary font-bold">Vaani</span>
-                <span class="font-label-md text-[14px] px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant font-medium">Version 2.4.0 (Voice-First Engine)</span>
-              </div>
-              <span class="font-label-md text-[15px] text-secondary font-semibold">Bolo. Ho Gaya.</span>
-            </div>
-            <p class="font-body-md text-[16px] text-on-surface-variant leading-relaxed">
-              Designed to bring barrier-free, warm, and natural voice assistance to every home. No passwords to remember. No complicated menus.
-            </p>
-          </div>
-
-          <div class="flex flex-wrap items-center justify-between gap-3 pt-2">
-            <button type="button" onclick="resetAllSettings()" class="inline-flex items-center gap-2 px-4 py-3 rounded-full text-outline hover:text-error hover:bg-error-container/20 font-label-lg text-[17px] transition-colors focus:outline-none cursor-pointer">
-              <span aria-hidden="true" class="material-symbols-outlined text-[20px]">restart_alt</span>
-              <span>Reset all settings to default</span>
-            </button>
-            <div id="save-toast" class="hidden font-label-md text-[14px] text-secondary font-medium items-center gap-2 bg-secondary-container px-4 py-2 rounded-full">
-              <span class="material-symbols-outlined text-[18px]">check_circle</span>
-              <span>Changes saved instantly</span>
-            </div>
-          </div>
-        </section>
-      </div>
-    </div>
-
-    <!-- ==================== VIEW 3: HELP & SUPPORT ==================== -->
-    <div id="view-help" class="app-view hidden flex-col w-full">
-      <div class="relative w-full max-w-4xl mx-auto flex flex-col items-center pb-8">
-        <div class="hidden md:block absolute -top-12 left-1/2 -translate-x-1/2 w-96 h-64 bg-primary-fixed-dim/20 rounded-full blur-3xl pointer-events-none -z-10"></div>
-
-        <!-- Header -->
-        <div class="text-left md:text-center w-full max-w-2xl mb-8 md:mb-14">
-          <div class="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-secondary-container md:bg-surface-container text-on-secondary-container md:text-primary mb-4 md:mb-6 shadow-sm">
-            <span aria-hidden="true" class="material-symbols-outlined text-[18px] md:text-[20px]" style="font-variation-settings: 'FILL' 1;">volunteer_activism</span>
-            <span class="font-label-md text-[14px] md:text-[15px] font-semibold tracking-wide uppercase">Dedicated Elder Assistance</span>
-          </div>
-          <h1 class="font-headline-lg-mobile md:font-display-lg text-[26px] md:text-[48px] text-on-surface tracking-tight font-bold mb-3 md:mb-4">How can we help?</h1>
-          <p class="font-body-lg md:font-body-xl text-[19px] md:text-[22px] text-on-surface-variant font-normal leading-relaxed">
-            Using Vaani is simple. You speak naturally, and we handle everything else with zero complications.
-          </p>
-        </div>
-
-        <!-- Mobile Reassurance Card -->
-        <div class="w-full md:hidden rounded-2xl overflow-hidden shadow-sm bg-gradient-to-br from-[#DCEFE7] via-[#e9f7ef] to-[#cbeda8]/60 mb-8 p-5 border border-[#E3E9E1]">
-          <div class="flex items-center gap-3">
-            <span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-primary text-on-primary shrink-0">
-              <span class="material-symbols-outlined text-[22px]">hearing</span>
-            </span>
-            <span class="font-label-lg text-[18px] text-on-surface font-semibold">Always listening, patient &amp; respectful</span>
-          </div>
-        </div>
-
-        <!-- 3 Simple Steps (3-col Desktop, Stacked Mobile) -->
-        <section aria-labelledby="simple-steps-heading" class="w-full mb-10 md:mb-16">
-          <div class="flex md:hidden items-center justify-between mb-4">
-            <h2 class="font-headline-md-mobile text-[22px] text-on-surface font-semibold">3 Easy Steps</h2>
-            <span class="font-label-md text-[14px] text-primary font-semibold">Simple as 1-2-3</span>
-          </div>
-          <h2 id="simple-steps-heading" class="sr-only">Three Simple Steps to Use Vaani</h2>
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 md:gap-6">
-            <div class="bg-surface-container-lowest rounded-2xl md:rounded-xl p-6 md:p-8 shadow-sm border border-[#E3E9E1] flex flex-col justify-between">
-              <div>
-                <div class="flex items-center justify-between mb-5 md:mb-8">
-                  <span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-primary md:bg-surface-container-high font-label-lg text-[18px] text-on-primary md:text-primary font-bold">01</span>
-                  <div class="w-14 h-14 md:w-16 md:h-16 rounded-full bg-secondary-container flex items-center justify-center text-primary">
-                    <span class="material-symbols-outlined text-[30px] md:text-[34px]" style="font-variation-settings: 'FILL' 1;">mic</span>
-                  </div>
-                </div>
-                <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[26px] text-on-surface font-semibold mb-2 md:mb-3">Tap the microphone</h3>
-                <p class="font-body-md text-[17px] text-on-surface-variant leading-relaxed">Click the big round green button in the center of your screen. No need to hold it down.</p>
-              </div>
-              <div class="mt-6 pt-3 flex items-center gap-2 text-primary font-label-md text-[15px] font-medium">
-                <span class="material-symbols-outlined text-[18px]">touch_app</span>
-                <span>Single gentle tap</span>
-              </div>
-            </div>
-
-            <div class="bg-surface-container-lowest rounded-2xl md:rounded-xl p-6 md:p-8 shadow-sm border border-[#E3E9E1] flex flex-col justify-between">
-              <div>
-                <div class="flex items-center justify-between mb-5 md:mb-8">
-                  <span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-primary-container md:bg-surface-container-high font-label-lg text-[18px] text-on-primary md:text-primary font-bold">02</span>
-                  <div class="w-14 h-14 md:w-16 md:h-16 rounded-full bg-secondary-container flex items-center justify-center text-primary">
-                    <span class="material-symbols-outlined text-[30px] md:text-[34px]">graphic_eq</span>
-                  </div>
-                </div>
-                <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[26px] text-on-surface font-semibold mb-2 md:mb-3">Say what you need</h3>
-                <p class="font-body-md text-[17px] text-on-surface-variant leading-relaxed">Speak comfortably in your natural everyday words without rush. Hindi, English, or Hinglish.</p>
-              </div>
-              <div class="mt-6 pt-3 flex items-center gap-2 text-primary font-label-md text-[15px] font-medium">
-                <span class="material-symbols-outlined text-[18px]">record_voice_over</span>
-                <span>Take your time</span>
-              </div>
-            </div>
-
-            <div class="bg-surface-container-lowest rounded-2xl md:rounded-xl p-6 md:p-8 shadow-sm border border-[#E3E9E1] flex flex-col justify-between">
-              <div>
-                <div class="flex items-center justify-between mb-5 md:mb-8">
-                  <span class="inline-flex items-center justify-center w-10 h-10 rounded-full bg-tertiary md:bg-surface-container-high font-label-lg text-[18px] text-on-tertiary md:text-primary font-bold">03</span>
-                  <div class="w-14 h-14 md:w-16 md:h-16 rounded-full bg-secondary-container flex items-center justify-center text-primary">
-                    <span class="material-symbols-outlined text-[30px] md:text-[34px]" style="font-variation-settings: 'FILL' 1;">task_alt</span>
-                  </div>
-                </div>
-                <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[26px] text-on-surface font-semibold mb-2 md:mb-3">Vaani gets it done</h3>
-                <p class="font-body-md text-[17px] text-on-surface-variant leading-relaxed">Sit back while Vaani immediately carries out your requested task with clear spoken confirmation.</p>
-              </div>
-              <div class="mt-6 pt-3 flex items-center gap-2 text-primary font-label-md text-[15px] font-medium">
-                <span class="material-symbols-outlined text-[18px]">verified</span>
-                <span>Instant calm response</span>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Practice Examples Banner -->
-        <div class="w-full flex flex-col gap-3 p-5 md:p-6 rounded-2xl bg-secondary-fixed text-on-secondary-fixed mb-10 md:mb-14 shadow-sm">
-          <div class="flex items-center gap-2">
-            <span class="material-symbols-outlined text-secondary text-[24px]">lightbulb</span>
-            <h3 class="font-label-lg text-[18px] font-bold">Try saying these examples:</h3>
-          </div>
-          <div class="flex flex-wrap gap-2.5 pt-1">
-            <button type="button" onclick="navigateTo('home');runPromptChip('Check Reliance share price')" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-surface-container-lowest text-on-surface text-[15px] font-label-md font-medium shadow-sm hover:bg-surface-container cursor-pointer">
-              <span class="material-symbols-outlined text-primary text-[18px]">record_voice_over</span>
-              <span>“Reliance ka bhav batao”</span>
-            </button>
-            <button type="button" onclick="navigateTo('home');runPromptChip('Call my son')" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-surface-container-lowest text-on-surface text-[15px] font-label-md font-medium shadow-sm hover:bg-surface-container cursor-pointer">
-              <span class="material-symbols-outlined text-primary text-[18px]">record_voice_over</span>
-              <span>“Call my son”</span>
-            </button>
-            <button type="button" onclick="navigateTo('home');runPromptChip('What is the weather today')" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-full bg-surface-container-lowest text-on-surface text-[15px] font-label-md font-medium shadow-sm hover:bg-surface-container cursor-pointer">
-              <span class="material-symbols-outlined text-primary text-[18px]">record_voice_over</span>
-              <span>“Mausam kaisa hai?”</span>
-            </button>
-          </div>
-        </div>
-
-        <!-- FAQ Accordion -->
-        <section aria-labelledby="faq-heading" class="w-full mb-12">
-          <div class="text-left md:text-center mb-6 md:mb-8">
-            <h2 id="faq-heading" class="font-headline-md-mobile md:font-headline-lg text-[22px] md:text-[36px] text-on-surface font-semibold mb-2">Common Questions Answered</h2>
-            <p class="font-body-md md:font-body-lg text-[17px] md:text-[19px] text-on-surface-variant">Tap any question below to read clear instructions.</p>
-          </div>
-          <div id="faq-accordion-group" class="flex flex-col gap-3.5 w-full">
-            <div class="faq-item bg-surface-container-lowest rounded-2xl md:rounded-xl shadow-sm border border-[#E3E9E1] overflow-hidden">
-              <button type="button" aria-expanded="true" class="faq-toggle w-full min-h-[64px] px-5 md:px-8 py-4 md:py-5 flex items-center justify-between text-left focus:outline-none cursor-pointer">
-                <span class="font-label-lg md:font-headline-md text-[18px] md:text-[24px] text-on-surface font-medium pr-4">How do I use Vaani?</span>
-                <span class="material-symbols-outlined faq-arrow text-primary text-[28px] transition-transform duration-300 rotate-180 select-none">keyboard_arrow_down</span>
-              </button>
-              <div class="faq-content px-5 md:px-8 pb-5 md:pb-7 pt-1">
-                <p class="font-body-md md:font-body-lg text-[17px] md:text-[19px] text-on-surface-variant leading-relaxed bg-surface-container-low md:bg-transparent p-3.5 md:p-0 rounded-xl">
-                  Simply open the Home page and tap the central microphone button once. Speak your request naturally — like ‘Call my son’ or ‘Play Hanuman Chalisa’ — and Vaani takes care of the rest.
-                </p>
-              </div>
-            </div>
-
-            <div class="faq-item bg-surface-container-lowest rounded-2xl md:rounded-xl shadow-sm border border-[#E3E9E1] overflow-hidden">
-              <button type="button" aria-expanded="false" class="faq-toggle w-full min-h-[64px] px-5 md:px-8 py-4 md:py-5 flex items-center justify-between text-left focus:outline-none cursor-pointer">
-                <span class="font-label-lg md:font-headline-md text-[18px] md:text-[24px] text-on-surface font-medium pr-4">Which languages can I speak?</span>
-                <span class="material-symbols-outlined faq-arrow text-primary text-[28px] transition-transform duration-300 select-none">keyboard_arrow_down</span>
-              </button>
-              <div class="faq-content hidden px-5 md:px-8 pb-5 md:pb-7 pt-1">
-                <p class="font-body-md md:font-body-lg text-[17px] md:text-[19px] text-on-surface-variant leading-relaxed bg-surface-container-low md:bg-transparent p-3.5 md:p-0 rounded-xl">
-                  You can speak in English, Hindi, or conversational Hinglish. Vaani understands natural mixed phrases without needing you to switch settings between sentences.
-                </p>
-              </div>
-            </div>
-
-            <div class="faq-item bg-surface-container-lowest rounded-2xl md:rounded-xl shadow-sm border border-[#E3E9E1] overflow-hidden">
-              <button type="button" aria-expanded="false" class="faq-toggle w-full min-h-[64px] px-5 md:px-8 py-4 md:py-5 flex items-center justify-between text-left focus:outline-none cursor-pointer">
-                <span class="font-label-lg md:font-headline-md text-[18px] md:text-[24px] text-on-surface font-medium pr-4">Why is my microphone not working?</span>
-                <span class="material-symbols-outlined faq-arrow text-primary text-[28px] transition-transform duration-300 select-none">keyboard_arrow_down</span>
-              </button>
-              <div class="faq-content hidden px-5 md:px-8 pb-5 md:pb-7 pt-1">
-                <p class="font-body-md md:font-body-lg text-[17px] md:text-[19px] text-on-surface-variant leading-relaxed bg-surface-container-low md:bg-transparent p-3.5 md:p-0 rounded-xl">
-                  Make sure you open Vaani in Google Chrome over HTTPS and allow microphone access when prompted. You can also test your microphone anytime in Settings.
-                </p>
-              </div>
-            </div>
-
-            <div class="faq-item bg-surface-container-lowest rounded-2xl md:rounded-xl shadow-sm border border-[#E3E9E1] overflow-hidden">
-              <button type="button" aria-expanded="false" class="faq-toggle w-full min-h-[64px] px-5 md:px-8 py-4 md:py-5 flex items-center justify-between text-left focus:outline-none cursor-pointer">
-                <span class="font-label-lg md:font-headline-md text-[18px] md:text-[24px] text-on-surface font-medium pr-4">What happens if Vaani does not understand me?</span>
-                <span class="material-symbols-outlined faq-arrow text-primary text-[28px] transition-transform duration-300 select-none">keyboard_arrow_down</span>
-              </button>
-              <div class="faq-content hidden px-5 md:px-8 pb-5 md:pb-7 pt-1">
-                <p class="font-body-md md:font-body-lg text-[17px] md:text-[19px] text-on-surface-variant leading-relaxed bg-surface-container-low md:bg-transparent p-3.5 md:p-0 rounded-xl">
-                  If there is background noise or an unclear phrase, Vaani gently asks you to repeat. You can tap ‘Try Again’ or use the one-click Google search fallback.
-                </p>
-              </div>
-            </div>
-
-            <div class="faq-item bg-surface-container-lowest rounded-2xl md:rounded-xl shadow-sm border border-[#E3E9E1] overflow-hidden">
-              <button type="button" aria-expanded="false" class="faq-toggle w-full min-h-[64px] px-5 md:px-8 py-4 md:py-5 flex items-center justify-between text-left focus:outline-none cursor-pointer">
-                <span class="font-label-lg md:font-headline-md text-[18px] md:text-[24px] text-on-surface font-medium pr-4">Which tasks can Vaani perform?</span>
-                <span class="material-symbols-outlined faq-arrow text-primary text-[28px] transition-transform duration-300 select-none">keyboard_arrow_down</span>
-              </button>
-              <div class="faq-content hidden px-5 md:px-8 pb-5 md:pb-7 pt-1">
-                <p class="font-body-md md:font-body-lg text-[17px] md:text-[19px] text-on-surface-variant leading-relaxed bg-surface-container-low md:bg-transparent p-3.5 md:p-0 rounded-xl">
-                  Vaani can play YouTube videos, send WhatsApp or Instagram messages, make phone calls, show Google Maps directions, check stock prices, compare shopping prices, order food or cabs, explain PDF documents, and answer questions in AI mode.
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        <!-- Reassurance & Contact Strip -->
-        <section aria-label="Personalized Assistance Support" class="w-full bg-surface-container-low rounded-2xl md:rounded-xl p-6 md:p-10 shadow-sm border border-[#E3E9E1] mb-4">
-          <div class="flex flex-col md:flex-row items-start md:items-center justify-between gap-6 md:gap-8">
-            <div class="flex items-start gap-4 md:gap-5 max-w-lg">
-              <div class="w-12 h-12 md:w-14 md:h-14 rounded-full bg-primary flex-shrink-0 flex items-center justify-center text-on-primary shadow-sm">
-                <span aria-hidden="true" class="material-symbols-outlined text-[24px] md:text-[28px]">support_agent</span>
-              </div>
-              <div>
-                <h2 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[26px] text-on-surface font-bold mb-1">Need personalized help? Talk to our care guides.</h2>
-                <p class="font-body-md text-[16px] text-on-surface-variant">Available every day from 8 AM to 8 PM to assist you and your family patiently.</p>
-              </div>
-            </div>
-            <div class="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 w-full md:w-auto">
-              <a href="tel:180020082264" class="min-h-[60px] px-6 rounded-full bg-primary hover:bg-primary-container text-on-primary font-label-lg text-[17px] flex items-center justify-center gap-3 shadow-md transition-all">
-                <span aria-hidden="true" class="material-symbols-outlined text-[24px]">call</span>
-                <span class="flex flex-col items-start leading-tight">
-                  <span class="text-[13px] opacity-90 font-normal">Toll-Free Call</span>
-                  <span class="font-bold">1800-200-VAANI</span>
-                </span>
-              </a>
-              <a href="https://wa.me/" target="_blank" rel="noopener noreferrer" class="min-h-[60px] px-6 rounded-full bg-surface-container-highest hover:bg-surface-dim text-on-surface font-label-lg text-[17px] flex items-center justify-center gap-2.5 transition-colors">
-                <span aria-hidden="true" class="material-symbols-outlined text-secondary text-[24px]">chat</span>
-                <span>WhatsApp Care Team</span>
-              </a>
-            </div>
-          </div>
-        </section>
-      </div>
-    </div>
-
-  </div>
-</main>
-
-<!-- DESKTOP FOOTER -->
-<footer class="hidden md:block w-full bg-surface-container-low shadow-[0_-1px_6px_rgba(0,0,0,0.02)]">
-  <div class="max-w-7xl mx-auto px-6 lg:px-12 py-5 flex items-center justify-between gap-4">
-    <div class="font-label-md text-[15px] text-on-surface-variant font-medium">Vaani — Voice-First AI for Everyone</div>
-    <div class="flex items-center gap-2 font-label-md text-[15px] text-on-surface-variant">
-      <span aria-hidden="true" class="material-symbols-outlined text-primary text-[20px]">hearing</span>
-      <span>Peaceful Voice Mode Ready</span>
-    </div>
-  </div>
-</footer>
-
-<!-- MOBILE BOTTOM NAVIGATION -->
-<nav class="flex md:hidden fixed bottom-0 left-0 right-0 z-50 pb-safe bg-surface/95 backdrop-blur-xl shadow-[0_-2px_16px_rgba(18,30,25,0.06)] border-t border-[#E3E9E1]" aria-label="Mobile Navigation">
-  <div class="w-full h-20 px-2 flex items-center justify-around">
-    <a href="#home" id="nav-mob-home" onclick="navigateTo('home');return false;" class="nav-mob-link flex-1 flex flex-col items-center justify-center min-h-[64px] min-w-[64px] gap-1 transition-colors text-primary font-semibold">
-      <span class="material-symbols-outlined text-[30px]">mic</span>
-      <span class="font-label-md text-[14px]">Home</span>
-    </a>
-    <a href="#settings" id="nav-mob-settings" onclick="navigateTo('settings');return false;" class="nav-mob-link flex-1 flex flex-col items-center justify-center min-h-[64px] min-w-[64px] gap-1 transition-colors text-on-surface-variant">
-      <span class="material-symbols-outlined text-[30px]">tune</span>
-      <span class="font-label-md text-[14px]">Settings</span>
-    </a>
-    <a href="#help" id="nav-mob-help" onclick="navigateTo('help');return false;" class="nav-mob-link flex-1 flex flex-col items-center justify-center min-h-[64px] min-w-[64px] gap-1 transition-colors text-on-surface-variant">
-      <span class="material-symbols-outlined text-[30px]">support_agent</span>
-      <span class="font-label-md text-[14px]">Help &amp; Support</span>
-    </a>
-  </div>
-</nav>
-
+:root{--bg:#F7F3EC;--ink:#1C1917;--muted:#8A8178;--a:#F08A24;--b:#E8436B;--c:#4338CA}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%}
+body{background:var(--bg);color:var(--ink);font-family:Mukta,system-ui,sans-serif;height:100dvh;overflow:hidden;
+ display:flex;flex-direction:column;align-items:center;padding:calc(18px + env(safe-area-inset-top)) 28px calc(28px + env(safe-area-inset-bottom))}
+header{width:100%;display:flex;justify-content:space-between;align-items:center;font-size:18px}
+.brand{font-weight:600;letter-spacing:4px;text-transform:uppercase;font-size:15px;color:var(--muted)}
+#lang{border:0;background:none;font:inherit;font-size:18px;color:var(--muted);padding:6px 0}
+#lang b{color:var(--ink);font-weight:600}
+.stage{flex:1;width:100%;display:flex;flex-direction:column;justify-content:center;align-items:center;text-align:center;gap:14px}
+#said{font-size:20px;color:var(--muted);min-height:28px;max-width:100%}
+#line{font-family:"Tiro Devanagari Hindi",Mukta,serif;font-size:40px;line-height:1.25;max-width:100%;transition:opacity .3s}
+#line.small{font-size:32px}
+#price{font-size:56px;font-weight:300;letter-spacing:-1px;display:none}
+#price small{font-size:20px;color:var(--muted);margin-left:6px}
+#pick{display:none;margin-top:6px;padding:16px 30px;border-radius:999px;border:0;background:var(--c);color:#fff;font:inherit;font-size:22px}
+#go{display:none;margin-top:6px;padding:14px 30px;border-radius:999px;background:var(--ink);color:#fff;text-decoration:none;font-size:21px}
+.fade{animation:fade .45s ease}@keyframes fade{from{opacity:0;transform:translateY(8px)}}
+.micwrap{position:relative;width:170px;height:170px;display:grid;place-items:center;margin-bottom:6px}
+.halo{position:absolute;inset:-30px;border-radius:50%;background:radial-gradient(circle,#F08A2433,transparent 70%);animation:breathe 4s ease-in-out infinite}
+#mic{position:relative;width:150px;height:150px;border-radius:50%;border:0;padding:0;display:grid;place-items:center;
+ background:conic-gradient(from 210deg,var(--a),var(--b),var(--c),var(--a));box-shadow:0 20px 50px #C2410C40;transition:transform .25s}
+#mic:active{transform:scale(.95)}
+#mic svg{width:52px;height:52px;fill:#fff}
+@keyframes breathe{50%{transform:scale(1.08);opacity:.7}}
+.wave{display:none;gap:6px;align-items:center;height:56px}
+.wave span{width:6px;border-radius:6px;background:#fff;animation:w .9s ease-in-out infinite}
+.wave span:nth-child(2){animation-delay:.12s}.wave span:nth-child(3){animation-delay:.24s}.wave span:nth-child(4){animation-delay:.36s}.wave span:nth-child(5){animation-delay:.48s}
+@keyframes w{0%,100%{height:10px}50%{height:50px}}
+.ring{position:absolute;inset:10px;border-radius:50%;border:2px solid var(--b);opacity:0}
+body.listening .ring{animation:ring 1.6s ease-out infinite}body.listening .ring:nth-child(2){animation-delay:.8s}
+@keyframes ring{0%{inset:10px;opacity:.6}100%{inset:-40px;opacity:0}}
+body.listening #mic{transform:scale(1.06)}body.listening #mic svg{display:none}body.listening .wave{display:flex}
+body.thinking #mic{animation:spin 1.2s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}
+#hint{font-size:18px;color:var(--muted);min-height:26px}
+.right{display:flex;align-items:center;gap:14px}
+#mode{border:1px solid #E5DCCD;background:#fff;color:var(--ink);font:inherit;font-size:15px;
+ padding:7px 13px;border-radius:999px;box-shadow:0 2px 8px #0000000d}
+body.ask #mode{background:var(--c);color:#fff;border-color:var(--c)}
+body.ask #mic{background:conic-gradient(from 210deg,#0EA5E9,#6366F1,#A855F7,#0EA5E9);box-shadow:0 20px 50px #6366F140}
+body.ask .halo{background:radial-gradient(circle,#6366F133,transparent 70%)}
+#install{display:none;position:fixed;left:50%;transform:translateX(-50%);top:calc(64px + env(safe-area-inset-top));
+ border:0;background:var(--ink);color:#fff;font:inherit;font-size:16px;padding:9px 16px;border-radius:999px;box-shadow:0 6px 18px #0003;z-index:5}
+#line.status{font-family:Mukta,system-ui,sans-serif;font-size:30px;color:var(--ink)}
+.eq{display:inline-flex;gap:5px;align-items:flex-end;height:34px;margin-right:12px;vertical-align:middle}
+.eq i{width:5px;border-radius:4px;background:var(--b);animation:w .8s ease-in-out infinite}
+.eq i:nth-child(2){animation-delay:.12s}.eq i:nth-child(3){animation-delay:.24s}.eq i:nth-child(4){animation-delay:.36s}
+#line.answer{font-family:Mukta,system-ui,sans-serif;font-size:25px;line-height:1.45;text-align:left;max-height:46vh;overflow:auto}
+</style></head><body>
+<button id="install"></button><input type="file" id="file" accept="application/pdf,.pdf" hidden>
+<header><div class="brand">Vaani</div><div class="right"><button id="lang"></button><button id="mode"></button></div></header>
+<section class="stage">
+ <div id="said"></div>
+ <div id="line"></div>
+ <div id="price"></div>
+ <a id="go"></a><button id="pick"></button>
+</section>
+<div class="micwrap"><div class="halo"></div><div class="ring"></div><div class="ring"></div>
+ <button id="mic" aria-label="speak"><svg viewBox="0 0 24 24"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-6a3.5 3.5 0 1 0-7 0v6A3.5 3.5 0 0 0 12 15Zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.9V20H8.5a1 1 0 1 0 0 2h7a1 1 0 1 0 0-2H13v-2.6a6 6 0 0 0 5-5.9Z"/></svg>
+ <div class="wave"><span></span><span></span><span></span><span></span><span></span></div></button></div>
+<div id="hint"></div>
 <script>
-(function() {
-  const $ = id => document.getElementById(id);
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-
-  // Persistent user preferences
-  const defaultPrefs = {
-    lang: "en",
-    voice: "aditi",
-    speedIdx: 1,
-    chime: true,
-    langMix: true,
-    highContrast: false,
-    largeText: false
-  };
-  let prefs = Object.assign({}, defaultPrefs);
-  try {
-    const saved = JSON.parse(localStorage.getItem("vaani_prefs") || "{}");
-    prefs = Object.assign({}, defaultPrefs, saved);
-  } catch (e) {}
-
-  let currentView = "home";
-  let voiceState = "idle";
-  let mode = new URLSearchParams(location.search).get("mode") === "ask" ? "ask" : "do";
-  let hist = [];
-  let busy = false;
-  let rec = null;
-  let lastTranscript = "";
-  let activeFetchController = null;
-  let deferredPrompt = null;
-
-  const SPEED_STEPS = [
-    { rate: 0.75, label: "0.75x Gentle" },
-    { rate: 0.92, label: "1.0x Normal" },
-    { rate: 1.2, label: "1.25x Brisk" }
-  ];
-
-  const COPY = {
-    en: {
-      srLang: "en-IN",
-      heroTitle: "Hello! How can I help you?",
-      heroSub: "Just speak naturally. I've got it.",
-      aiTitle: "Ask me anything",
-      aiSub: "I'll explain in simple words",
-      tapToSpeak: "Tap to Speak",
-      speakOwn: "Speak in your own words",
-      listening: "I'm listening...",
-      listeningSub: 'Say anything, like "Play Hanuman Chalisa"',
-      processing: "Understanding your request...",
-      processingSub: "Just a moment",
-      speaking: "Vaani is speaking...",
-      speakingSub: "Listen to the response",
-      done: "Done!",
-      doneSub: "Task finished smoothly",
-      errTitle: "Sorry, I didn't understand.",
-      errSub: "Please tap below to speak again",
-      trySaying: "Try saying",
-      chip1: "“Play Hanuman Chalisa”",
-      chip2: "“Call my son”",
-      chip3: "“Show directions”",
-      chromeErr: "Please open Vaani in Google Chrome for voice recognition.",
-      netErr: "Connection problem. Please try again."
-    },
-    hi: {
-      srLang: "hi-IN",
-      heroTitle: "नमस्ते! बोलिए, क्या करना है?",
-      heroSub: "आराम से बोलिए, मैं संभाल लूंगी।",
-      aiTitle: "कुछ भी पूछिए",
-      aiSub: "मैं आसान शब्दों में समझाऊंगी",
-      tapToSpeak: "बोलने के लिए दबाएं",
-      speakOwn: "अपने शब्दों में बोलिए",
-      listening: "सुन रही हूं…",
-      listeningSub: 'कुछ भी बोलिए, जैसे "हनुमान चालीसा बजाओ"',
-      processing: "समझ रही हूं…",
-      processingSub: "एक पल रुकिए",
-      speaking: "वाणी बोल रही है…",
-      speakingSub: "जवाब सुनिए",
-      done: "हो गया!",
-      doneSub: "काम पूरा हुआ",
-      errTitle: "आवाज़ समझ नहीं आई।",
-      errSub: "कृपया फिर से दबाकर बोलिए",
-      trySaying: "बोलकर देखें",
-      chip1: "“हनुमान चालीसा बजाओ”",
-      chip2: "“बेटे को कॉल करो”",
-      chip3: "“रास्ता दिखाओ”",
-      chromeErr: "आवाज़ के लिए कृपया Google Chrome में खोलिए।",
-      netErr: "इंटरनेट में दिक्कत है। फिर कोशिश कीजिए।"
-    },
-    hng: {
-      srLang: "hi-IN",
-      heroTitle: "Hello! Kya madad karun?",
-      heroSub: "Aaram se boliye, main samajh jaungi.",
-      aiTitle: "Kuch bhi puchiye",
-      aiSub: "Main aasaan shabdon mein samjhaungi",
-      tapToSpeak: "Tap to Speak",
-      speakOwn: "Hindi ya English mein boliye",
-      listening: "Sun rahi hoon...",
-      listeningSub: 'Jaise "Play Hanuman Chalisa" ya "Beta ko call karo"',
-      processing: "Samajh rahi hoon...",
-      processingSub: "Bas ek pal",
-      speaking: "Vaani bol rahi hai...",
-      speakingSub: "Jawab suniye",
-      done: "Ho Gaya!",
-      doneSub: "Task completed smoothly",
-      errTitle: "Awaaz samajh nahi aayi.",
-      errSub: "Phir se tap karke boliye",
-      trySaying: "Try saying",
-      chip1: "“Play Hanuman Chalisa”",
-      chip2: "“Call my son”",
-      chip3: "“Show directions”",
-      chromeErr: "Please open Vaani in Google Chrome for voice.",
-      netErr: "Connection problem. Please try again."
-    }
-  };
-
-  function savePrefs() {
-    try { localStorage.setItem("vaani_prefs", JSON.stringify(prefs)); } catch (e) {}
-    flashSaveToast();
-  }
-
-  let toastTimer = null;
-  function flashSaveToast() {
-    const t = $("save-toast");
-    if (!t) return;
-    t.classList.remove("hidden");
-    t.classList.add("flex");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { t.classList.add("hidden"); t.classList.remove("flex"); }, 2200);
-  }
-
-  // Gentle chime via Web Audio API
-  function playChime(freq) {
-    if (!prefs.chime) return;
-    try {
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = "sine";
-      osc.frequency.setValueAtTime(freq || 528, ctx.currentTime);
-      gain.gain.setValueAtTime(0.08, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.25);
-      osc.connect(gain);
-      gain.connect(ctx.destination);
-      osc.start();
-      osc.stop(ctx.currentTime + 0.25);
-    } catch (e) {}
-  }
-
-  // Navigation between Home / Settings / Help
-  window.navigateTo = function(view) {
-    currentView = view;
-    ["home", "settings", "help"].forEach(v => {
-      const el = $("view-" + v);
-      if (el) {
-        el.classList.toggle("hidden", v !== view);
-        el.classList.toggle("flex", v === view);
-      }
-      const dNav = $("nav-desk-" + v);
-      if (dNav) {
-        if (v === view) {
-          dNav.className = "nav-desk-link min-h-[48px] px-5 py-2.5 rounded-full font-label-lg text-[18px] transition-colors flex items-center justify-center bg-surface-container-high text-on-surface font-semibold";
-        } else {
-          dNav.className = "nav-desk-link min-h-[48px] px-5 py-2.5 rounded-full font-label-lg text-[18px] text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors flex items-center justify-center";
-        }
-      }
-      const mNav = $("nav-mob-" + v);
-      if (mNav) {
-        if (v === view) {
-          mNav.className = "nav-mob-link flex-1 flex flex-col items-center justify-center min-h-[64px] min-w-[64px] gap-1 transition-colors text-primary font-semibold";
-        } else {
-          mNav.className = "nav-mob-link flex-1 flex flex-col items-center justify-center min-h-[64px] min-w-[64px] gap-1 transition-colors text-on-surface-variant";
-        }
-      }
-    });
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  };
-
-  function applyLanguageUI() {
-    const c = COPY[prefs.lang] || COPY.en;
-    if ($("headerLangSelect")) $("headerLangSelect").value = prefs.lang;
-    $("hero-title").textContent = mode === "ask" ? c.aiTitle : c.heroTitle;
-    $("hero-subtitle").textContent = mode === "ask" ? c.aiSub : c.heroSub;
-    $("trySayingTitle").textContent = c.trySaying;
-    $("chip1Label").textContent = c.chip1;
-    $("chip2Label").textContent = c.chip2;
-    $("chip3Label").textContent = c.chip3;
-    document.querySelectorAll(".ai-mode-label").forEach(el => {
-      el.textContent = mode === "ask" ? "AI Mode: On" : "AI Mode: Off";
-    });
-    document.querySelectorAll(".ai-mode-label-short").forEach(el => {
-      el.textContent = mode === "ask" ? "AI On" : "AI";
-    });
-    const aiDesk = $("aiModeBtnDesk");
-    if (aiDesk) {
-      aiDesk.classList.toggle("bg-primary", mode === "ask");
-      aiDesk.classList.toggle("text-on-primary", mode === "ask");
-      aiDesk.classList.toggle("bg-surface", mode !== "ask");
-    }
-    const aiMob = $("aiModeBtnMob");
-    if (aiMob) {
-      aiMob.classList.toggle("bg-primary", mode === "ask");
-      aiMob.classList.toggle("text-on-primary", mode === "ask");
-      aiMob.classList.toggle("bg-surface-container-lowest", mode !== "ask");
-    }
-    syncLangCards();
-    if (voiceState === "idle") setVoiceState("idle");
-  }
-
-  function syncLangCards() {
-    document.querySelectorAll(".lang-opt-card").forEach(card => {
-      const val = card.getAttribute("data-lang");
-      const radio = card.querySelector("input[type=radio]");
-      const bubble = card.querySelector(".lang-check");
-      const icon = bubble.querySelector(".material-symbols-outlined");
-      const active = val === prefs.lang;
-      if (radio) radio.checked = active;
-      card.classList.toggle("bg-surface-container-low", active);
-      card.classList.toggle("bg-surface", !active);
-      bubble.classList.toggle("bg-primary", active);
-      bubble.classList.toggle("text-on-primary", active);
-      bubble.classList.toggle("bg-surface-container-high", !active);
-      bubble.classList.toggle("text-on-surface-variant", !active);
-      icon.classList.toggle("opacity-0", !active);
-    });
-  }
-
-  function syncVoiceCards() {
-    document.querySelectorAll(".voice-opt-card").forEach(card => {
-      const val = card.getAttribute("data-voice");
-      const radio = card.querySelector("input[type=radio]");
-      const bubble = card.querySelector(".voice-check");
-      const icon = bubble.querySelector(".material-symbols-outlined");
-      const active = val === prefs.voice;
-      if (radio) radio.checked = active;
-      card.classList.toggle("bg-surface-container-low", active);
-      card.classList.toggle("bg-surface", !active);
-      bubble.classList.toggle("bg-primary", active);
-      bubble.classList.toggle("text-on-primary", active);
-      bubble.classList.toggle("bg-surface-container-high", !active);
-      bubble.classList.toggle("text-on-surface-variant", !active);
-      icon.classList.toggle("opacity-0", !active);
-    });
-  }
-
-  function syncSpeedUI() {
-    const idx = Number(prefs.speedIdx);
-    const step = SPEED_STEPS[idx] || SPEED_STEPS[1];
-    if ($("speed-indicator")) $("speed-indicator").textContent = step.label;
-    if ($("speed-slider")) $("speed-slider").value = String(idx);
-    [0, 1, 2].forEach(i => {
-      const btn = $("speed-btn-" + i);
-      if (!btn) return;
-      const active = i === idx;
-      btn.classList.toggle("bg-primary", active);
-      btn.classList.toggle("text-on-primary", active);
-      btn.classList.toggle("shadow-sm", active);
-      btn.classList.toggle("bg-surface-container", !active);
-      btn.classList.toggle("text-on-surface", !active);
-    });
-  }
-
-  function syncToggleUI(btn, checked) {
-    if (!btn) return;
-    btn.setAttribute("aria-checked", String(checked));
-    const knob = btn.querySelector("span");
-    btn.classList.toggle("bg-primary", checked);
-    btn.classList.toggle("bg-surface-dim", !checked);
-    knob.classList.toggle("translate-x-7", checked);
-    knob.classList.toggle("ml-1", checked);
-    knob.classList.toggle("translate-x-1", !checked);
-  }
-
-  function applyAccessibilityUI() {
-    document.body.classList.toggle("high-contrast", !!prefs.highContrast);
-    document.body.classList.toggle("extra-large-text", !!prefs.largeText);
-    syncToggleUI($("toggle-chime"), !!prefs.chime);
-    syncToggleUI($("toggle-lang-mix"), !!prefs.langMix);
-    syncToggleUI($("toggle-contrast"), !!prefs.highContrast);
-    syncToggleUI($("toggle-large-text"), !!prefs.largeText);
-  }
-
-  window.setSpeedIndex = function(idx) {
-    prefs.speedIdx = Math.max(0, Math.min(2, Number(idx)));
-    syncSpeedUI();
-    savePrefs();
-  };
-
-  window.togglePrefSwitch = function(key, btn) {
-    prefs[key] = !prefs[key];
-    applyAccessibilityUI();
-    savePrefs();
-  };
-
-  window.toggleAiMode = function() {
-    if (busy) return;
-    mode = mode === "ask" ? "do" : "ask";
-    hist = [];
-    try { speechSynthesis.cancel(); } catch (e) {}
-    applyLanguageUI();
-  };
-
-  // Voice State Machine (6 States matching Stitch)
-  window.setVoiceState = function(state, detail) {
-    voiceState = state;
-    detail = detail || {};
-    const c = COPY[prefs.lang] || COPY.en;
-    const ringOuter = $("ring-outer");
-    const ringMid = $("ring-mid");
-    const ringInner = $("ring-inner");
-    const micBtn = $("micBtn");
-    const micIcon = $("micIcon");
-    const mainLabel = $("micMainLabel");
-    const subLabel = $("micSubLabel");
-    const waveDesk = $("wave-bars-desk");
-    const waveMob = $("wave-bars-mob");
-    const cancelPill = $("cancel-pill-container");
-    const feedbackCard = $("activeStateFeedback");
-    const stateDotMob = $("state-dot-mob");
-    const stateLabelMob = $("current-state-label-mob");
-    const stateSelDesk = $("stateSelectorDesk");
-
-    if (stateSelDesk) stateSelDesk.value = state;
-
-    ringOuter.className = "absolute w-48 h-48 md:w-[280px] md:h-[280px] rounded-full bg-secondary-fixed/40 transition-all duration-700 pointer-events-none";
-    if (ringMid) ringMid.className = "hidden md:block absolute w-[220px] h-[220px] rounded-full bg-surface-container-high opacity-70 transition-all duration-500 pointer-events-none";
-    ringInner.className = "absolute w-36 h-36 md:w-[160px] md:h-[160px] rounded-full bg-secondary-fixed-dim/50 md:bg-secondary-container opacity-90 transition-all duration-300 pointer-events-none";
-    micBtn.className = "relative z-30 w-28 h-28 md:w-[120px] md:h-[120px] rounded-full bg-gradient-to-b from-[#145C4B] to-[#168A72] md:bg-gradient-to-br md:from-primary md:to-primary-container text-on-primary flex items-center justify-center shadow-xl hover:scale-105 active:scale-95 transition-all duration-200 cursor-pointer focus:outline-none focus:ring-4 focus:ring-secondary-fixed";
-    micIcon.classList.remove("animate-spin");
-    waveDesk.classList.add("hidden");
-    waveDesk.classList.remove("flex");
-    waveMob.classList.add("opacity-0");
-    cancelPill.classList.add("hidden");
-    feedbackCard.classList.add("hidden");
-    if (stateDotMob) stateDotMob.className = "inline-block w-2.5 h-2.5 rounded-full bg-primary";
-
-    if (state === "idle") {
-      micIcon.textContent = "mic";
-      mainLabel.textContent = c.tapToSpeak;
-      subLabel.textContent = c.speakOwn;
-      if (stateLabelMob) stateLabelMob.textContent = "Mode: Idle";
-    } else if (state === "listening") {
-      micIcon.textContent = "mic";
-      mainLabel.textContent = c.listening;
-      subLabel.textContent = c.listeningSub;
-      ringOuter.classList.add("animate-pulse", "scale-125", "opacity-80");
-      if (ringMid) ringMid.classList.add("animate-ping", "opacity-30");
-      ringInner.classList.add("scale-110");
-      waveDesk.classList.remove("hidden");
-      waveDesk.classList.add("flex");
-      waveMob.classList.remove("opacity-0");
-      cancelPill.classList.remove("hidden");
-      if (stateDotMob) stateDotMob.classList.add("animate-pulse");
-      if (stateLabelMob) stateLabelMob.textContent = "Listening...";
-      feedbackCard.classList.remove("hidden");
-      feedbackCard.innerHTML = `
-        <div class="flex items-center justify-between gap-4">
-          <div class="flex items-center gap-3">
-            <span class="w-3 h-3 rounded-full bg-error animate-ping"></span>
-            <span class="font-label-lg text-[17px] text-primary font-bold">Transcribing Live:</span>
-          </div>
-          <button onclick="cancelVoiceFlow()" type="button" class="min-h-[44px] px-4 py-1.5 bg-surface-container hover:bg-surface-container-high rounded-full font-label-md text-[14px] text-on-surface font-semibold cursor-pointer">Stop</button>
-        </div>
-        <p id="liveTranscriptText" class="font-voice-prompt text-[22px] text-on-surface font-medium mt-3 italic">“…”</p>
-      `;
-    } else if (state === "processing") {
-      micIcon.textContent = "sync";
-      micIcon.classList.add("animate-spin");
-      mainLabel.textContent = c.processing;
-      subLabel.textContent = c.processingSub;
-      ringOuter.classList.add("animate-pulse", "opacity-60");
-      cancelPill.classList.remove("hidden");
-      if (stateLabelMob) stateLabelMob.textContent = "Thinking...";
-      feedbackCard.classList.remove("hidden");
-      feedbackCard.innerHTML = `
-        <div class="flex items-center gap-4">
-          <span class="material-symbols-outlined text-primary text-[28px] animate-spin">progress_activity</span>
-          <div>
-            <p class="font-label-lg text-[17px] text-on-surface font-bold">Interpreting Speech</p>
-            <p class="font-body-md text-[15px] text-on-surface-variant">${escapeHtml(detail.text || "Processing your request…")}</p>
-          </div>
-        </div>
-      `;
-    } else if (state === "speaking") {
-      micIcon.textContent = "volume_up";
-      mainLabel.textContent = c.speaking;
-      subLabel.textContent = c.speakingSub;
-      ringOuter.classList.add("animate-pulse", "opacity-80");
-      waveDesk.classList.remove("hidden");
-      waveDesk.classList.add("flex");
-      waveMob.classList.remove("opacity-0");
-      cancelPill.classList.remove("hidden");
-      if (stateLabelMob) stateLabelMob.textContent = "Speaking...";
-      feedbackCard.classList.remove("hidden");
-      feedbackCard.innerHTML = `
-        <div class="flex items-center justify-between gap-4">
-          <div class="flex items-center gap-3">
-            <span class="material-symbols-outlined text-primary text-[24px]">graphic_eq</span>
-            <span class="font-label-lg text-[17px] text-primary font-bold">Playing Audio Response:</span>
-          </div>
-          <button onclick="cancelVoiceFlow()" type="button" class="min-h-[44px] px-4 py-1.5 bg-surface-container rounded-full font-label-md text-[14px] text-on-surface font-semibold cursor-pointer">Ruko / Stop</button>
-        </div>
-        <p class="font-voice-prompt text-[22px] text-on-surface font-medium mt-3">“${escapeHtml(detail.speak || "")}”</p>
-      `;
-    } else if (state === "success") {
-      micIcon.textContent = "check_circle";
-      micBtn.className = "relative z-30 w-28 h-28 md:w-[120px] md:h-[120px] rounded-full bg-tertiary text-on-primary flex items-center justify-center shadow-xl transition-all duration-200 cursor-pointer";
-      mainLabel.textContent = c.done;
-      subLabel.textContent = c.doneSub;
-      if (stateLabelMob) stateLabelMob.textContent = "Completed!";
-      feedbackCard.classList.remove("hidden");
-      feedbackCard.innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div class="flex items-center gap-3">
-            <span class="material-symbols-outlined text-tertiary text-[28px]" style="font-variation-settings: 'FILL' 1;">task_alt</span>
-            <span class="font-label-lg text-[17px] text-on-surface font-bold">${escapeHtml(detail.speak || "Action Completed Successfully")}</span>
-          </div>
-          <button onclick="setVoiceState('idle')" type="button" class="min-h-[44px] px-5 py-1.5 bg-primary text-on-primary rounded-full font-label-md text-[15px] font-semibold cursor-pointer">Speak Again</button>
-        </div>
-      `;
-    } else if (state === "error") {
-      micIcon.textContent = "error_outline";
-      micBtn.className = "relative z-30 w-28 h-28 md:w-[120px] md:h-[120px] rounded-full bg-error text-on-error flex items-center justify-center shadow-xl transition-all duration-200 cursor-pointer";
-      ringOuter.classList.add("bg-error-container", "opacity-60");
-      if (stateDotMob) stateDotMob.className = "inline-block w-2.5 h-2.5 rounded-full bg-error";
-      if (stateLabelMob) stateLabelMob.textContent = "Try again";
-      mainLabel.textContent = c.errTitle;
-      subLabel.textContent = c.errSub;
-      feedbackCard.classList.remove("hidden");
-      const qSearch = "https://www.google.com/search?q=" + encodeURIComponent(lastTranscript || "Vaani help");
-      feedbackCard.innerHTML = `
-        <div class="flex flex-col gap-3">
-          <div class="flex items-center gap-3">
-            <span class="material-symbols-outlined text-error text-[28px]">info</span>
-            <p class="font-label-lg text-[17px] text-on-surface font-bold">${escapeHtml(detail.message || "I couldn't hear you clearly.")}</p>
-          </div>
-          <p class="font-body-md text-[15px] text-on-surface-variant">Try speaking a little louder, or use one of the quick suggestions below.</p>
-          <div class="flex flex-wrap gap-3 mt-1">
-            <button onclick="startListening()" type="button" class="min-h-[48px] px-5 bg-primary text-on-primary rounded-xl font-label-md text-[15px] font-semibold cursor-pointer">Try Again</button>
-            <a href="${qSearch}" target="_blank" rel="noopener noreferrer" class="min-h-[48px] px-5 bg-surface-container text-on-surface rounded-xl font-label-md text-[15px] font-semibold inline-flex items-center">Search Google</a>
-          </div>
-        </div>
-      `;
-    }
-  };
-
-  function escapeHtml(str) {
-    return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-  }
-
-  // Speech Synthesis using saved Voice & Speed preferences
-  function say(text, done) {
-    let finished = false;
-    const fin = () => { if (!finished) { finished = true; if (done) done(); } };
-    try {
-      speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(text);
-      const isHi = /[\u0900-\u097F]/.test(text);
-      u.lang = isHi ? "hi-IN" : "en-IN";
-      u.rate = (SPEED_STEPS[prefs.speedIdx] || SPEED_STEPS[1]).rate;
-      const voices = speechSynthesis.getVoices ? speechSynthesis.getVoices() : [];
-      if (voices.length) {
-        const targetLang = isHi ? "hi" : "en";
-        const matching = voices.filter(v => v.lang.toLowerCase().startsWith(targetLang));
-        if (matching.length) {
-          if (prefs.voice === "aarav") u.pitch = 0.88;
-          else if (prefs.voice === "kavita") { u.pitch = 1.05; u.rate = Math.max(0.7, u.rate - 0.1); }
-          u.voice = matching[0];
-        }
-      }
-      u.onend = fin;
-      u.onerror = fin;
-      speechSynthesis.speak(u);
-    } catch (e) {}
-    setTimeout(fin, Math.min(25000, 1500 + (text || "").length * 80));
-  }
-
-  // Render Contextual Result Card matching Stitch Cards
-  function renderResultCard(d, rawText) {
-    const container = $("dynamicResultCard");
-    if (!container) return;
-    const isAndroid = /Android/i.test(navigator.userAgent);
-    const targetUrl = (isAndroid && d.app_url) ? d.app_url : d.url;
-    const intent = d.intent || "chat";
-    const speak = d.speak || "";
-    let html = "";
-
-    if (intent === "stock" && d.data && d.data.price) {
-      const cur = d.data.currency === "INR" ? "₹" : (d.data.currency || "");
-      const priceStr = Number(d.data.price).toLocaleString("en-IN", { maximumFractionDigits: 2 });
-      html = `
-        <div class="flex flex-col gap-6">
-          <div class="flex items-center justify-between gap-3">
-            <div class="flex items-center gap-4">
-              <span class="w-12 h-12 rounded-2xl bg-surface-container text-primary flex items-center justify-center"><span class="material-symbols-outlined text-[28px]">trending_up</span></span>
-              <div>
-                <span class="font-label-md text-[15px] text-on-surface-variant font-medium">Stock Price</span>
-                <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-bold">${escapeHtml(d.data.ticker || rawText)}</h3>
-              </div>
-            </div>
-            <span class="font-label-md text-[14px] bg-surface-container px-3 py-1 rounded-full text-secondary font-semibold">Live Quote</span>
-          </div>
-          <div class="p-6 bg-surface rounded-2xl flex flex-col sm:flex-row sm:items-baseline justify-between gap-4">
-            <div class="font-display-lg text-[42px] md:text-[48px] font-bold text-on-surface">${escapeHtml(cur)}${escapeHtml(priceStr)}</div>
-            <div class="font-body-md text-[16px] text-on-surface-variant">${escapeHtml(speak)}</div>
-          </div>
-          <button onclick="resetVoiceFlow()" type="button" class="min-h-[56px] w-full bg-surface-container hover:bg-surface-container-high text-on-surface rounded-full md:rounded-2xl font-label-lg text-[18px] font-semibold cursor-pointer">Back to Home</button>
-        </div>
-      `;
-    } else if (intent === "call") {
-      html = `
-        <div class="flex flex-col gap-6">
-          <div class="flex items-center gap-4">
-            <span class="w-12 h-12 rounded-2xl bg-secondary-fixed text-on-secondary-fixed flex items-center justify-center"><span class="material-symbols-outlined text-[28px]">phone_in_talk</span></span>
-            <div>
-              <span class="font-label-md text-[15px] text-on-surface-variant font-medium">Ready to make a call</span>
-              <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-bold">${escapeHtml(speak)}</h3>
-            </div>
-          </div>
-          <div class="flex flex-col sm:flex-row gap-3">
-            ${targetUrl ? `<a href="${escapeHtml(targetUrl)}" class="min-h-[56px] flex-1 bg-primary hover:bg-primary-container text-on-primary rounded-full md:rounded-2xl font-label-lg text-[18px] font-bold flex items-center justify-center gap-2 shadow-sm"><span class="material-symbols-outlined text-[24px]">call</span><span>Open Dialer / Call</span></a>` : ""}
-            <button onclick="resetVoiceFlow()" type="button" class="min-h-[56px] px-6 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-full md:rounded-2xl font-label-lg text-[18px] font-semibold cursor-pointer">Done</button>
-          </div>
-        </div>
-      `;
-    } else if (intent === "whatsapp" || intent === "ig_dm") {
-      const label = intent === "whatsapp" ? "Continue to WhatsApp" : "Open Instagram";
-      html = `
-        <div class="flex flex-col gap-6">
-          <div class="flex items-center gap-4">
-            <span class="w-12 h-12 rounded-2xl bg-secondary-container text-secondary flex items-center justify-center"><span class="material-symbols-outlined text-[28px]">chat</span></span>
-            <div>
-              <span class="font-label-md text-[15px] text-on-surface-variant font-medium">Messaging</span>
-              <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-bold">${escapeHtml(speak)}</h3>
-            </div>
-          </div>
-          <div class="p-5 bg-surface rounded-2xl">
-            <span class="font-label-md text-[14px] text-secondary font-semibold uppercase tracking-wider block mb-1">Spoken Request:</span>
-            <p class="font-voice-prompt text-[20px] md:text-[22px] text-on-surface font-medium italic">“${escapeHtml(rawText)}”</p>
-          </div>
-          <div class="flex flex-col sm:flex-row gap-3">
-            ${targetUrl ? `<a href="${escapeHtml(targetUrl)}" target="_blank" rel="noopener noreferrer" class="min-h-[56px] flex-1 bg-primary hover:bg-primary-container text-on-primary rounded-full md:rounded-2xl font-label-lg text-[18px] font-bold flex items-center justify-center gap-2 shadow-sm"><span class="material-symbols-outlined text-[24px]">send</span><span>${label}</span></a>` : ""}
-            <button onclick="resetVoiceFlow()" type="button" class="min-h-[56px] px-6 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-full md:rounded-2xl font-label-lg text-[18px] font-semibold cursor-pointer">Cancel</button>
-          </div>
-        </div>
-      `;
-    } else if (d.action === "pick_file") {
-      html = `
-        <div class="flex flex-col gap-6">
-          <div class="flex items-center gap-4">
-            <span class="w-12 h-12 rounded-2xl bg-secondary-container text-secondary flex items-center justify-center"><span class="material-symbols-outlined text-[28px]">description</span></span>
-            <div>
-              <span class="font-label-md text-[15px] text-on-surface-variant font-medium">Document Helper</span>
-              <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[28px] text-primary font-bold">${escapeHtml(speak)}</h3>
-            </div>
-          </div>
-          <div class="flex flex-col sm:flex-row gap-3">
-            <button onclick="triggerPdfPicker()" type="button" class="min-h-[56px] flex-1 bg-primary hover:bg-primary-container text-on-primary rounded-full md:rounded-2xl font-label-lg text-[18px] font-bold flex items-center justify-center gap-2 shadow-sm cursor-pointer">
-              <span class="material-symbols-outlined text-[24px]">upload_file</span>
-              <span>Choose PDF</span>
-            </button>
-            <button onclick="resetVoiceFlow()" type="button" class="min-h-[56px] px-6 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-full md:rounded-2xl font-label-lg text-[18px] font-semibold cursor-pointer">Cancel</button>
-          </div>
-        </div>
-      `;
-    } else {
-      const iconMap = { youtube: "play_circle", maps: "directions", shop: "shopping_bag", compare: "compare_arrows", food: "restaurant", cab: "local_taxi", hotel: "hotel", news: "newspaper", search: "search", chat: "auto_awesome", open_url: "apps" };
-      const icon = iconMap[intent] || "task_alt";
-      const openLink = targetUrl || d.link || null;
-      const openLabel = d.link ? "Open in ChatGPT" : "Open";
-      html = `
-        <div class="flex flex-col gap-6">
-          <div class="flex items-center gap-4">
-            <span class="w-12 h-12 rounded-2xl bg-secondary-container text-secondary flex items-center justify-center"><span class="material-symbols-outlined text-[28px]">${icon}</span></span>
-            <div>
-              <span class="font-label-md text-[15px] text-on-surface-variant font-medium">${escapeHtml(rawText)}</span>
-              <h3 class="font-headline-md-mobile md:font-headline-md text-[22px] md:text-[26px] text-primary font-bold">${escapeHtml(speak)}</h3>
-            </div>
-          </div>
-          <div class="flex flex-col sm:flex-row gap-3">
-            ${openLink ? `<a href="${escapeHtml(openLink)}" target="_blank" rel="noopener noreferrer" class="min-h-[56px] flex-1 bg-primary hover:bg-primary-container text-on-primary rounded-full md:rounded-2xl font-label-lg text-[18px] font-bold flex items-center justify-center gap-2 shadow-sm"><span class="material-symbols-outlined text-[24px]">open_in_new</span><span>${openLabel}</span></a>` : ""}
-            <button onclick="resetVoiceFlow()" type="button" class="min-h-[56px] px-6 bg-surface-container hover:bg-surface-container-high text-on-surface rounded-full md:rounded-2xl font-label-lg text-[18px] font-semibold cursor-pointer">Done</button>
-          </div>
-        </div>
-      `;
-    }
-    container.innerHTML = html;
-  }
-
-  // Send command or AI question to existing backend
-  async function sendToBackend(text) {
-    if (busy) return;
-    busy = true;
-    lastTranscript = text;
-    setVoiceState("processing", { text });
-
-    try {
-      activeFetchController = new AbortController();
-      const timeoutMs = mode === "ask" ? 20000 : 12000;
-      const timer = setTimeout(() => activeFetchController.abort(), timeoutMs);
-      const endpoint = mode === "ask" ? "/ask" : "/command";
-      const payload = mode === "ask" ? { text, history: hist } : { text };
-
-      const res = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-        signal: activeFetchController.signal
-      });
-      clearTimeout(timer);
-      if (!res.ok) throw new Error("Server " + res.status);
-
-      const d = await res.json();
-      if (d.data && d.data.copy) {
-        try { navigator.clipboard.writeText(d.data.copy); } catch (e) {}
-      }
-      if (mode === "ask") {
-        hist.push({ role: "user", content: text }, { role: "assistant", content: d.speak });
-        hist = hist.slice(-6);
-      }
-
-      renderResultCard(d, text);
-      setVoiceState("speaking", { speak: d.speak });
-      playChime(660);
-
-      const isAndroid = /Android/i.test(navigator.userAgent);
-      const target = (isAndroid && d.app_url) ? d.app_url : d.url;
-      const shouldOpen = d.action === "open_url" && target;
-
-      say(d.speak, () => {
-        if (voiceState === "idle") return;
-        setVoiceState("success", { speak: d.speak });
-        if (shouldOpen) {
-          setTimeout(() => { location.href = target; }, 350);
-        }
-      });
-    } catch (e) {
-      if (e.name !== "AbortError") {
-        const c = COPY[prefs.lang] || COPY.en;
-        setVoiceState("error", { message: c.netErr });
-        say(c.netErr);
-      }
-    } finally {
-      busy = false;
-      activeFetchController = null;
-    }
-  }
-
-  // Real Speech Recognition
-  window.startListening = function() {
-    if (busy) return;
-    if (!SR) {
-      const c = COPY[prefs.lang] || COPY.en;
-      setVoiceState("error", { message: c.chromeErr });
-      return;
-    }
-    try { speechSynthesis.cancel(); } catch (e) {}
-    rec = new SR();
-    rec.lang = (COPY[prefs.lang] || COPY.en).srLang;
-    rec.interimResults = true;
-    let finalText = "";
-
-    rec.onstart = () => {
-      playChime(528);
-      setVoiceState("listening");
-    };
-    rec.onresult = (e) => {
-      let t = "";
-      for (const x of e.results) {
-        t += x[0].transcript;
-        if (x.isFinal) finalText = t;
-      }
-      const el = $("liveTranscriptText");
-      if (el) el.textContent = "“" + (t || "…") + "”";
-    };
-    rec.onerror = (ev) => {
-      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-        setVoiceState("error", { message: "Microphone permission was blocked. Please allow microphone access in your browser." });
-      }
-    };
-    rec.onend = () => {
-      rec = null;
-      if (finalText.trim()) {
-        sendToBackend(finalText.trim());
-      } else if (voiceState === "listening") {
-        setVoiceState("error", { message: "I couldn't hear you clearly." });
-      }
-    };
-    rec.start();
-  };
-
-  window.toggleMic = function() {
-    if (rec) { rec.stop(); return; }
-    if (busy) { cancelVoiceFlow(); return; }
-    startListening();
-  };
-
-  window.cancelVoiceFlow = function() {
-    if (rec) { try { rec.abort(); } catch (e) {} rec = null; }
-    if (activeFetchController) { try { activeFetchController.abort(); } catch (e) {} activeFetchController = null; }
-    try { speechSynthesis.cancel(); } catch (e) {}
-    busy = false;
-    setVoiceState("idle");
-  };
-
-  window.resetVoiceFlow = function() {
-    cancelVoiceFlow();
-  };
-
-  window.runPromptChip = function(promptText) {
-    if (busy) cancelVoiceFlow();
-    sendToBackend(promptText);
-  };
-
-  // PDF Upload -> /summarize
-  window.triggerPdfPicker = function() {
-    if ($("pdfFileInput")) $("pdfFileInput").click();
-  };
-
-  if ($("pdfFileInput")) {
-    $("pdfFileInput").onchange = () => {
-      const f = $("pdfFileInput").files[0];
-      $("pdfFileInput").value = "";
-      if (!f) return;
-      if (f.size > 15 * 1024 * 1024) {
-        setVoiceState("error", { message: "File is too large (max 15 MB)." });
-        return;
-      }
-      const rd = new FileReader();
-      rd.onload = async () => {
-        busy = true;
-        setVoiceState("processing", { text: "Reading " + f.name + "…" });
-        try {
-          const ctl = new AbortController();
-          const to = setTimeout(() => ctl.abort(), 40000);
-          const r = await fetch("/summarize", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ name: f.name, b64: rd.result, lang: prefs.lang === "hi" ? "hi" : "en" }),
-            signal: ctl.signal
-          });
-          clearTimeout(to);
-          if (!r.ok) throw new Error("Server " + r.status);
-          const d = await r.json();
-          renderResultCard(d, "📄 " + f.name);
-          setVoiceState("speaking", { speak: d.speak });
-          say(d.speak, () => setVoiceState("success", { speak: d.speak }));
-        } catch (e) {
-          setVoiceState("error", { message: "Could not read PDF right now." });
-        } finally {
-          busy = false;
-        }
-      };
-      rd.readAsDataURL(f);
-    };
-  }
-
-  // Settings: Voice Sample Preview
-  window.playVoicePreview = function(ev, voiceId, btn) {
-    ev.preventDefault();
-    ev.stopPropagation();
-    prefs.voice = voiceId;
-    syncVoiceCards();
-    savePrefs();
-    const samples = {
-      aditi: "Namaste Ji, main aapki sahayak hoon.",
-      aarav: "Namaste, main aapki kya madad karoon?",
-      kavita: "Shant mann se boliye, main sun rahi hoon."
-    };
-    const icon = btn.querySelector(".play-icon");
-    const label = btn.querySelector(".btn-text");
-    if (icon) icon.textContent = "graphic_eq";
-    if (label) label.textContent = "Speaking...";
-    say(samples[voiceId] || samples.aditi, () => {
-      if (icon) icon.textContent = "volume_up";
-      if (label) label.textContent = "Listen Sample";
-    });
-  };
-
-  // Settings: Real Microphone Tester (Web Audio API)
-  let micTestStream = null;
-  let micTestRaf = null;
-  window.toggleMicTest = async function() {
-    const btn = $("mic-test-btn");
-    const icon = $("mic-test-icon");
-    const label = $("mic-test-label");
-    const dot = $("mic-status-dot");
-    const statusText = $("mic-status-text");
-    const levelPct = $("mic-level-pct");
-    const bars = document.querySelectorAll("#visualizer-bars .bar");
-
-    if (micTestStream) {
-      cancelAnimationFrame(micTestRaf);
-      micTestStream.getTracks().forEach(t => t.stop());
-      micTestStream = null;
-      btn.classList.remove("bg-error");
-      btn.classList.add("bg-primary");
-      icon.textContent = "mic";
-      label.textContent = "Test Microphone";
-      dot.className = "w-2.5 h-2.5 rounded-full bg-outline-variant";
-      statusText.textContent = "Sensor idle — Tap ‘Test Microphone’ to check";
-      levelPct.textContent = "0%";
-      bars.forEach(b => { b.style.height = "12px"; b.classList.remove("bg-primary"); b.classList.add("bg-surface-container"); });
-      return;
-    }
-
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      statusText.textContent = "Microphone API unavailable (requires HTTPS).";
-      return;
-    }
-    try {
-      micTestStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const ctx = new (window.AudioContext || window.webkitAudioContext)();
-      const src = ctx.createMediaStreamSource(micTestStream);
-      const analyser = ctx.createAnalyser();
-      analyser.fftSize = 32;
-      src.connect(analyser);
-      const data = new Uint8Array(analyser.frequencyBinCount);
-
-      btn.classList.remove("bg-primary");
-      btn.classList.add("bg-error");
-      icon.textContent = "stop";
-      label.textContent = "Stop Test";
-      dot.className = "w-2.5 h-2.5 rounded-full bg-primary animate-pulse";
-      statusText.textContent = "Listening… Speak normally to see levels.";
-
-      const tick = () => {
-        if (!micTestStream) return;
-        analyser.getByteFrequencyData(data);
-        const avg = data.reduce((a, b) => a + b, 0) / data.length;
-        const pct = Math.min(100, Math.round((avg / 140) * 100));
-        levelPct.textContent = pct + "%";
-        bars.forEach((bar, i) => {
-          const val = data[i % data.length] || 0;
-          const h = Math.max(8, Math.min(30, Math.round((val / 255) * 30) + 6));
-          bar.style.height = h + "px";
-          bar.classList.toggle("bg-primary", val > 18);
-          bar.classList.toggle("bg-surface-container", val <= 18);
-        });
-        micTestRaf = requestAnimationFrame(tick);
-      };
-      tick();
-    } catch (err) {
-      statusText.textContent = "Permission denied or no microphone found.";
-      const badge = $("mic-perm-badge");
-      if (badge) { badge.textContent = "Permission Needed"; badge.classList.add("bg-error"); }
-    }
-  };
-
-  window.resetAllSettings = function() {
-    prefs = Object.assign({}, defaultPrefs);
-    applyLanguageUI();
-    syncVoiceCards();
-    syncSpeedUI();
-    applyAccessibilityUI();
-    savePrefs();
-  };
-
-  // Wire up event listeners
-  if ($("headerLangSelect")) {
-    $("headerLangSelect").onchange = (e) => {
-      prefs.lang = e.target.value;
-      applyLanguageUI();
-      savePrefs();
-    };
-  }
-  if ($("stateSelectorDesk")) {
-    $("stateSelectorDesk").onchange = (e) => {
-      setVoiceState(e.target.value, { text: "Preview mode", speak: "Playing Hanuman Chalisa on YouTube now." });
-    };
-  }
-  if ($("speed-slider")) {
-    $("speed-slider").oninput = (e) => setSpeedIndex(e.target.value);
-  }
-  document.querySelectorAll('input[name="voice_choice"]').forEach(r => {
-    r.onchange = () => { prefs.voice = r.value; syncVoiceCards(); savePrefs(); };
-  });
-  document.querySelectorAll('input[name="primary_lang"]').forEach(r => {
-    r.onchange = () => { prefs.lang = r.value; applyLanguageUI(); savePrefs(); };
-  });
-
-  // FAQ Accordion
-  document.querySelectorAll(".faq-item").forEach(item => {
-    const btn = item.querySelector(".faq-toggle");
-    const content = item.querySelector(".faq-content");
-    const arrow = item.querySelector(".faq-arrow");
-    if (!btn) return;
-    btn.addEventListener("click", () => {
-      const expanded = btn.getAttribute("aria-expanded") === "true";
-      document.querySelectorAll(".faq-item").forEach(other => {
-        other.querySelector(".faq-toggle").setAttribute("aria-expanded", "false");
-        other.querySelector(".faq-content").classList.add("hidden");
-        other.querySelector(".faq-arrow").classList.remove("rotate-180");
-      });
-      if (!expanded) {
-        btn.setAttribute("aria-expanded", "true");
-        content.classList.remove("hidden");
-        arrow.classList.add("rotate-180");
-      }
-    });
-  });
-
-  // PWA Install & Service Worker
-  window.addEventListener("beforeinstallprompt", e => {
-    e.preventDefault();
-    deferredPrompt = e;
-    const b = $("installBtn");
-    if (b) { b.classList.remove("hidden"); b.classList.add("inline-flex"); }
-  });
-  if ($("installBtn")) {
-    $("installBtn").onclick = async () => {
-      if (!deferredPrompt) return;
-      deferredPrompt.prompt();
-      await deferredPrompt.userChoice;
-      deferredPrompt = null;
-      $("installBtn").classList.add("hidden");
-    };
-  }
-  if ("serviceWorker" in navigator) {
-    navigator.serviceWorker.register("/sw.js").catch(() => {});
-  }
-
-  // Initial render
-  applyLanguageUI();
-  syncVoiceCards();
-  syncSpeedUI();
-  applyAccessibilityUI();
-})();
-</script>
-</body>
-</html>
+const T={hi:{lang:"hi-IN",sw:"<b>हि</b> · EN",g:["सुप्रभात","नमस्ते","शुभ संध्या"],q:"बोलिए, क्या करना है?",
+  idle:"बटन दबाइए और बोलिए",listen:"सुन रही हूं…",think:"एक पल…",err:"आवाज़ नहीं आई। फिर से दबाइए।",net:"इंटरनेट में दिक्कत है। फिर कोशिश कीजिए।",open:"खोलिए",chrome:"कृपया Chrome में खोलिए",
+  ask:"✨ AI",back:"✕ AI",askq:"कुछ भी पूछिए",askg:"मैं समझाऊंगी",askh:"जैसे: क्या ये मैसेज धोखा है?"},
+ en:{lang:"en-IN",sw:"हि · <b>EN</b>",g:["Good morning","Hello","Good evening"],q:"What can I do for you?",
+  idle:"Tap and speak",listen:"Listening…",think:"One moment…",err:"I couldn't hear you. Tap again.",net:"Connection problem. Please try again.",open:"Open",chrome:"Please open in Chrome",
+  ask:"✨ AI",back:"✕ AI",askq:"Ask me anything",askg:"I'll explain",askh:"e.g. Is this message a scam?"}};
+let MODE="do",HIST=[];
+let L="hi",busy=false,rec=null;
+const $=id=>document.getElementById(id),B=document.body;
+function show(said,line,opts){opts=opts||{};$("said").textContent=said||"";const l=$("line");l.textContent=line;l.className=line.length>40?"small fade":"fade";
+ const p=$("price");if(opts.price){p.innerHTML="";p.append(opts.price);const s=document.createElement("small");s.textContent=opts.cur;p.append(s);p.style.display="block";p.className="fade"}else p.style.display="none";
+ const g=$("go");if(opts.url){g.href=opts.url;g.textContent=(opts.label||T[L].open)+" →";g.style.display="inline-block";g.className="fade"}else g.style.display="none";
+ const pk=$("pick");if(opts.pick){pk.textContent=L==="hi"?"📄 PDF चुनिए":"📄 Choose PDF";pk.style.display="inline-block";pk.className="fade"}else pk.style.display="none"}
+function greet(){const h=new Date().getHours(),t=T[L];$("lang").innerHTML=t.sw;
+ if(MODE==="ask"){show(t.askq,t.askg);$("hint").textContent=t.askh;$("mode").textContent=t.back}
+ else{show(t.q,t.g[h<12?0:h<17?1:2]);$("hint").textContent=t.idle;$("mode").textContent=t.ask}}
+function status(kind){const l=$("line");l.className="status fade";
+ if(kind==="speak"){l.innerHTML='<span class="eq"><i></i><i></i><i></i><i></i></span>'+(L==="hi"?"बोल रही हूं":"Speaking")}
+ else if(kind==="done"){l.textContent=L==="hi"?"✓ हो गया":"✓ Done"}
+ else if(kind==="open"){l.textContent=L==="hi"?"↗ खोल रही हूं":"↗ Opening"}}
+function say(t,done){let f=false;const fin=()=>{if(!f){f=true;done&&done()}};
+ try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang=/[ऀ-ॿ]/.test(t)?"hi-IN":"en-IN";u.rate=.85;u.onend=fin;speechSynthesis.speak(u)}catch(e){}
+ setTimeout(fin,Math.min(25000,1500+t.length*80))}
+async function send(text){if(busy)return;busy=true;B.classList.add("thinking");show(text,T[L].think);$("hint").textContent="";
+ try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),MODE==="ask"?20000:12000);
+  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text};
+  const r=await fetch(ep,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:ctl.signal});clearTimeout(to);
+  if(!r.ok)throw new Error("Server "+r.status);
+  const d=await r.json();B.classList.remove("thinking");const isAndroid=/Android/i.test(navigator.userAgent);const target=(isAndroid&&d.app_url)?d.app_url:d.url;const go=d.action==="open_url"&&target;
+  const price=d.intent==="stock"&&d.data&&d.data.price?Number(d.data.price).toLocaleString("en-IN",{maximumFractionDigits:2}):null;
+  if(d.data&&d.data.copy){try{navigator.clipboard.writeText(d.data.copy)}catch(e){}}
+  if(d.action==="pick_file"){show(text,"",{pick:true});status("speak");say(d.speak,()=>{$("line").textContent=""});$("hint").textContent=T[L].idle;busy=false;return}
+  show(text,"",{price:price,cur:d.data&&d.data.currency==="INR"?"₹":(d.data&&d.data.currency)||""});status("speak");
+  if(MODE==="ask"){HIST.push({role:"user",content:text},{role:"assistant",content:d.speak});HIST=HIST.slice(-6);$("hint").textContent=T[L].askq}
+  else $("hint").textContent=T[L].idle;
+  say(d.speak,()=>{if(go){status("open");setTimeout(()=>{location.href=target},300);
+     setTimeout(()=>{if(document.visibilityState==="visible"){const g=$("go");g.href=target;g.textContent=T[L].open+" →";g.style.display="inline-block"}},2500)}
+   else status("done")});
+ }catch(e){B.classList.remove("thinking");show(text,"");status("speak");say(T[L].net,()=>status("done"));
+  $("hint").textContent=(e.name==="AbortError"?"Timeout: server took too long":String(e.message||e)).slice(0,80)}
+ busy=false}
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+$("mic").onclick=()=>{if(rec){rec.stop();return}if(busy)return;
+ if(!SR){$("hint").textContent=T[L].chrome;return}
+ speechSynthesis.cancel();rec=new SR();rec.lang=T[L].lang;rec.interimResults=true;let final="";
+ rec.onstart=()=>{B.classList.add("listening");show("","…");$("hint").textContent=T[L].listen};
+ rec.onresult=e=>{let t="";for(const x of e.results){t+=x[0].transcript;if(x.isFinal)final=t}$("line").textContent=t;$("line").className=t.length>40?"small":""};
+ rec.onerror=()=>{};
+ rec.onend=()=>{B.classList.remove("listening");rec=null;if(final.trim())send(final.trim());else{show("",T[L].err);$("hint").textContent=T[L].idle}};
+ rec.start()};
+$("lang").onclick=()=>{L=L==="hi"?"en":"hi";greet()};
+$("pick").onclick=()=>$("file").click();
+$("file").onchange=()=>{const f=$("file").files[0];$("file").value="";if(!f)return;
+ if(f.size>15*1024*1024){show(f.name,L==="hi"?"फाइल बहुत बड़ी है":"File is too big");return}
+ const rd=new FileReader();rd.onload=async()=>{busy=true;B.classList.add("thinking");show("📄 "+f.name,L==="hi"?"पढ़ रही हूं…":"Reading…");$("hint").textContent="";
+  try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),40000);
+   const r=await fetch("/summarize",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({name:f.name,b64:rd.result,lang:L}),signal:ctl.signal});clearTimeout(to);
+   if(!r.ok)throw new Error("Server "+r.status);const d=await r.json();B.classList.remove("thinking");
+   show("📄 "+f.name,"",{url:d.link||null,label:L==="hi"?"ChatGPT में हल पूछिए":"Get a solution in ChatGPT"});status("speak");say(d.speak,()=>status("done"));
+  }catch(e){B.classList.remove("thinking");show("📄 "+f.name,"");status("speak");say(T[L].net,()=>status("done"));$("hint").textContent=String(e.message||e).slice(0,80)}
+  $("hint").textContent=T[L].idle;busy=false};rd.readAsDataURL(f)};
+let deferred=null;
+window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferred=e;const b=$("install");b.textContent=L==="hi"?"📲 होम स्क्रीन पर जोड़ें":"📲 Add to Home screen";b.style.display="block"});
+$("install").onclick=async()=>{if(!deferred)return;deferred.prompt();await deferred.userChoice;deferred=null;$("install").style.display="none"};
+window.addEventListener("appinstalled",()=>{$("install").style.display="none"});
+if("serviceWorker" in navigator){navigator.serviceWorker.register("/sw.js").catch(()=>{})}
+$("mode").onclick=()=>{if(busy)return;MODE=MODE==="ask"?"do":"ask";B.classList.toggle("ask",MODE==="ask");HIST=[];speechSynthesis.cancel();greet()};
+if(new URLSearchParams(location.search).get("mode")==="ask"){MODE="ask";B.classList.add("ask")}
+greet();
+</script></body></html>
 """
 
 
