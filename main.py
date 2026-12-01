@@ -415,7 +415,7 @@ def drop_budget(t):
 # ---------------- Two-way conversation: ask when something important is missing ----------------
 CLARIFY = {
     "ticket": ("Ticket for what? Train, bus, flight or movie?", "किस चीज़ का टिकट? ट्रेन, बस, फ्लाइट या मूवी?",
-               [("Train", "ट्रेन"), ("Bus", "बस"), ("Flight", "फ्लाइट"), ("Movie", "मूवी")], "{} ticket"),
+               [("Train", "ट्रेन"), ("Bus", "बस"), ("Flight", "फ्लाइट"), ("Movie", "मूवी")], "{} ticket book karo"),
     "train": ("From where to where?", "कहां से कहां जाना है?", [], "train ticket {}"),
     "bus": ("From where to where?", "कहां से कहां जाना है?", [], "bus ticket {}"),
     "flight": ("From where to where?", "कहां से कहां जाना है?", [], "flight ticket {}"),
@@ -563,7 +563,7 @@ def flipkart_prices(query, limit=4):
 
 # ================= Smart Scam & UPI Guardian =================
 SCAM_RULES = [  # (pattern, weight, reason_en, reason_hi)
-    (r"(ask|asked|asking|maang|mang|manga|maangi|मांग|बता).{0,25}\b(otp|pin|cvv)\b|\b(otp|pin|cvv)\b.{0,25}(maang|mang|manga|asked|bata do|batao|मांग|बताओ)|ओटीपी.{0,20}(मांग|बता)",
+    (r"(ask|asked|asking|tell|give|send|share|provide|forward|maang|mang|manga|maangi|batao|bata do|bhejo|मांग|माँग|बता|भेज|दे दो).{0,25}\b(otp|pin|cvv)\b|\b(otp|pin|cvv)\b.{0,25}(maang|mang|manga|asked|bata do|batao|bhej do|मांग|माँग|बताओ|बता दो)|ओटीपी.{0,20}(मांग|माँग|बता)",
      45, "Someone asking for your OTP/PIN is always a fraud", "कोई OTP या PIN मांगे तो वह हमेशा धोखा है"),
     (r"(bijli|बिजली|electricity|power|light|bill).{0,80}(cut|kat|disconnect|band|कट|काट|बंद)|(disconnect|कट).{0,60}(bijli|बिजली|electricity|power)",
      40, "Threatens to cut your electricity", "बिजली काटने की धमकी दी है"),
@@ -594,7 +594,7 @@ SCAM_RULES = [  # (pattern, weight, reason_en, reason_hi)
      "Asks for a fee first", "पहले फीस मांगी गई है"),
     (r"don'?t tell (anyone|family)|kisi ko mat batana|किसी को मत", 25, "Tells you to keep it secret", "किसी को न बताने को कहा है"),
 ]
-SAFE_HINTS = r"do not share (it|this|your otp) with anyone|never share your otp|किसी के साथ साझा न करें"
+SAFE_HINTS = r"(do not|don'?t|never|pls do not|please do not) (share|disclose|tell)( (it|this|your otp|the otp|otp|this otp|your pin))?( with anyone| to anyone)?|किसी के साथ साझा न करें|किसी को न बताएं|किसी को ना बताएं"
 
 ASK_TRIGGER = (r"\b(fraud|scam|dhokha|fake|farzi|asli|sahi hai kya|sach hai kya|link daba|link dabau|link khol|"
                r"otp maang|otp manga|digital arrest|kyc|lottery|bijli katne|bijli kat|account block|kya yeh sahi|"
@@ -614,59 +614,92 @@ def family_contact():
     return (next(iter(c.items())) if c else (None, None))
 
 
+PROMO = (r"\b(offer|sale|\d+% ?off|discount|shop now|limited time|unsubscribe|t&c|tnc|coupon|free delivery|upto \d+%|"
+         r"flat \d+%|best price|hurry|order now|new collection|recharge now|plan|data pack|loan approved|pre-approved)\b")
+
+
 def scam_check(text, hi):
-    low = (text or "").lower()
-    probe = low + " " + norm(text or "")
-    score, reasons = 0, []
+    """Verdict + evidence + one next step. Labels: likely scam / likely spam / no obvious warning signs / not enough information."""
+    raw = (text or "").strip()
+    low = raw.lower()
+    probe = low + " " + norm(raw)
+    genuine_warning = bool(re.search(SAFE_HINTS, probe, re.I))
+    probe = re.sub(SAFE_HINTS, " ", probe, flags=re.I)   # "never share your OTP" is the bank's warning, not a request
+    score, reasons, evidence, asks_otp = 0, [], [], False
     for pat, w, en, hn in SCAM_RULES:
-        if re.search(pat, probe, re.I):
-            if w == 35 and "OTP" in en and re.search(SAFE_HINTS, probe, re.I) and not re.search(r"https?://|call|share (the|your) otp with", probe):
-                continue   # a normal bank OTP SMS that itself says "do not share"
-            score += w
-            reasons.append(hn if hi else en)
-    level = "danger" if score >= 40 else ("caution" if score >= 20 else "safe")
-    if groq_key() and text and len(text) > 15:
+        m = re.search(pat, probe, re.I)
+        if not m:
+            continue
+        if w == 35 and "OTP" in en and genuine_warning and not re.search(r"https?://|bata do|batao|tell me|give me", probe):
+            continue   # an ordinary OTP SMS that itself warns "never share"
+        if w == 45 and "OTP" in en:
+            asks_otp = True
+        score += w
+        reasons.append(hn if hi else en)
+        ev = m.group(0).strip()[:40]
+        if ev and ev not in evidence:
+            evidence.append(ev)
+    promo = bool(re.search(PROMO, probe, re.I))
+    llm_reason = None
+    if groq_key() and len(raw) > 15:
         try:
-            j = json.loads(groq_chat([{"role": "system", "content": SCAM_LLM}, {"role": "user", "content": text[:1500]}],
+            j = json.loads(groq_chat([{"role": "system", "content": SCAM_LLM}, {"role": "user", "content": raw[:1500]}],
                                      temperature=0, max_tokens=120, timeout=7, json_mode=True))
-            v = {"fraud": "danger", "suspicious": "caution", "safe": "safe"}.get(j.get("verdict"), level)
-            order = ["safe", "caution", "danger"]
-            if order.index(v) > order.index(level):
-                level = v
-            r = j.get("reason_hi" if hi else "reason_en")
-            if r and v != "safe" and r not in reasons:
-                reasons.insert(0, r)
+            if j.get("verdict") == "fraud":
+                score = max(score, 40)
+            elif j.get("verdict") == "suspicious":
+                score = max(score, 20)
+            llm_reason = j.get("reason_hi" if hi else "reason_en")
+            if llm_reason and j.get("verdict") != "safe" and llm_reason not in reasons:
+                reasons.insert(0, llm_reason)
         except Exception as e:
             print("scam llm failed:", e)
+    words = len(re.findall(r"\w+", raw))
+    if score >= 20:
+        level = "danger"
+    elif promo:
+        level = "caution"
+    elif words < 6:
+        level = "unknown"
+    else:
+        level = "safe"
     reasons = reasons[:4]
     who, num = family_contact()
     alert_txt = ("🚨 Vaani alert: mujhe yeh message/call aaya hai. Vaani ke hisaab se yeh fraud ho sakta hai. "
-                 "Ek baar dekh lo, main kuch nahi dabaunga:\n\n" + (text or "")[:400])
+                 "Ek baar dekh lo, main kuch nahi dabaunga:\n\n" + raw[:400])
     alert_url = f"https://wa.me/{num}?text={q(alert_txt)}" if num else f"https://wa.me/?text={q(alert_txt)}"
     fam = (who or "").title() if who else ("परिवार" if hi else "family")
+    V = {"danger": ("शायद धोखा (Likely scam)", "Likely scam"), "caution": ("शायद स्पैम / विज्ञापन (Likely spam)", "Likely spam"),
+         "safe": ("कोई साफ़ खतरा नहीं दिखा", "No obvious warning signs"), "unknown": ("जानकारी काफ़ी नहीं", "Not enough information")}
+    verdict = V[level][0 if hi else 1]
     if level == "danger":
-        title = "धोखा है! लिंक मत दबाइए" if hi else "This is a FRAUD. Don't click."
-        speak = ("घबराइए मत। यह धोखा है। " + (reasons[0] + "। " if reasons else "") +
-                 "कोई लिंक मत दबाइए, कोई OTP या PIN मत बताइए, और पैसे मत भेजिए। नीचे बटन दबाकर अपने घरवालों को बता दीजिए।") if hi else \
-                ("Don't worry. This is a fraud. " + (reasons[0] + ". " if reasons else "") +
-                 "Do not click any link, never share OTP or PIN, and don't send money. Tap the button to tell your family.")
-        advice = (["लिंक मत दबाइए", "OTP / PIN किसी को मत बताइए", "पैसे मत भेजिए", "शक हो तो 1930 पर कॉल करें (साइबर हेल्पलाइन)"] if hi else
-                  ["Don't click the link", "Never share OTP / PIN", "Don't send money", "Report: call 1930 (cyber helpline)"])
+        if asks_otp:
+            lead = which(hi, "यह मैसेज आपका OTP माँग रहा है। किसी को OTP न दें। बैंक के अपने ऐप से जाँचें।",
+                         "This message is asking for your OTP. Don't give your OTP to anyone. Check in your bank's own app.")
+        else:
+            lead = which(hi, "घबराइए मत। यह शायद धोखा है। " + (reasons[0] + "। " if reasons else "") + "कोई लिंक मत दबाइए, OTP या PIN मत बताइए, पैसे मत भेजिए।",
+                         "Don't worry. This is likely a scam. " + (reasons[0] + ". " if reasons else "") + "Don't click links, don't share OTP or PIN, don't send money.")
+        title = which(hi, "धोखा लग रहा है — कुछ मत दबाइए", "Looks like a scam. Don't tap anything.")
+        nxt = which(hi, "मैसेज सबूत के लिए रखिए, भेजने वाले को ब्लॉक कीजिए, और 1930 या sancharsaathi.gov.in (चक्षु) पर रिपोर्ट कीजिए।",
+                    "Keep the message as evidence, block the sender, and report it on 1930 or sancharsaathi.gov.in (Chakshu).")
+        speak = lead + " " + which(hi, "नीचे बटन से घरवालों को बता दीजिए।", "Use the button below to tell your family.")
     elif level == "caution":
-        title = "सावधान! यह संदिग्ध है" if hi else "Careful, this looks suspicious"
-        speak = ("सावधान रहिए। यह मैसेज संदिग्ध लग रहा है। " + (reasons[0] + "। " if reasons else "") +
-                 "जब तक घरवालों से पूछ न लें, कुछ मत दबाइए।") if hi else \
-                ("Be careful, this looks suspicious. " + (reasons[0] + ". " if reasons else "") +
-                 "Don't tap anything until you ask your family.")
-        advice = ["घरवालों से पूछिए", "लिंक मत दबाइए", "OTP किसी को मत बताइए"] if hi else ["Ask your family first", "Don't click links", "Never share OTP"]
+        title = which(hi, "यह विज्ञापन/स्पैम लगता है", "This looks like spam / an advert")
+        nxt = which(hi, "ज़रूरत न हो तो आप चाहें तो इसे खुद डिलीट या ब्लॉक कर दें। लिंक दबाने से पहले घरवालों से पूछिए।",
+                    "If you don't need it, you can delete or block it yourself. Ask family before tapping any link.")
+        speak = which(hi, "यह शायद विज्ञापन या स्पैम है, धोखे के पक्के निशान नहीं दिखे। ", "This is likely spam or an advert, no clear signs of fraud. ") + nxt
+    elif level == "unknown":
+        title = which(hi, "पूरा मैसेज चाहिए", "I need the whole message")
+        nxt = which(hi, "पूरा मैसेज Vaani को शेयर कीजिए, चिपकाइए, या पढ़कर सुनाइए।", "Share, paste or read out the whole message.")
+        speak = which(hi, "इतने से पता नहीं चल रहा। ", "That's not enough to judge. ") + nxt
     else:
-        title = "कोई खतरा नहीं दिखा" if hi else "No fraud signs found"
-        speak = ("इसमें धोखे के कोई निशान नहीं दिखे। फिर भी OTP या PIN कभी किसी को मत बताइए।" if hi else
-                 "I don't see signs of fraud. Still, never share your OTP or PIN with anyone.")
-        advice = ["OTP / PIN कभी किसी को न बताएं"] if hi else ["Never share OTP / PIN"]
+        title = which(hi, "धोखे के निशान नहीं दिखे", "No obvious warning signs")
+        nxt = which(hi, "कुछ करने की ज़रूरत नहीं। फिर भी OTP या PIN कभी किसी को न बताएं।", "Nothing to do. Still, never share your OTP or PIN.")
+        speak = which(hi, "इसमें धोखे के कोई साफ़ निशान नहीं दिखे। ", "I don't see clear signs of fraud. ") + nxt
+    advice = [nxt]
     return {"intent": "scam", "speak": speak, "action": "none", "url": None, "app_url": None,
-            "data": {"card": "scam", "level": level, "title": title, "reasons": reasons, "advice": advice,
-                     "message": (text or "")[:500], "alert_url": alert_url, "alert_app_url": android_link(alert_url),
+            "data": {"card": "scam", "level": level, "verdict": verdict, "title": title, "reasons": reasons, "evidence": evidence[:4],
+                     "advice": advice, "message": raw[:500], "alert_url": alert_url, "alert_app_url": android_link(alert_url),
                      "alert_label": (f"{fam} को WhatsApp पर बताएं" if hi else f"Alert {fam} on WhatsApp")}}
 
 
@@ -679,7 +712,7 @@ NOT_PAY = r"\b(under|below|budget|price|kitne ka|kitna ka|sasta|tak ka|share|sto
 
 def parse_amount(t):
     t = t.replace(",", "")
-    m = re.search(r"(?:rs\.?|₹|inr)?\s*(\d+(?:\.\d+)?)\s*(k|hazar|hazaar|thousand|lakh|lac|हजार|हज़ार|लाख)?", t)
+    m = re.search(r"(?:rs\.?|₹|inr)?\s*(\d+(?:\.\d+)?)\s*(k|hazar|hazaar|thousand|lakh|lac|हजार|हज़ार|लाख)?(?![a-z\u0900-\u097F])", t)
     if not m:
         return None
     n = float(m.group(1))
@@ -817,10 +850,6 @@ def rule_parse(text):
     if has(t, ASK_TRIGGER) or re.search(ASK_TRIGGER, text or ""):
         return {"intent": "scam_check", "text": text}
 
-    # ---- Guardian: UPI double-check before paying ----
-    u = parse_upi(text)
-    if u:
-        return {"intent": "upi", "u": u}
 
     # ---- prices inside Vaani: "iPhone 15 ka price kya hai" / "price of boAt earbuds on flipkart" ----
     if has(t, r"\b(price|prices|kitne ka|kitna ka|kitne ki|kitni ki|daam|dam|keemat|kimat|cost|rate)\b|कीमत|दाम") and \
@@ -1433,11 +1462,1103 @@ def execute(p, raw_text, lang=None):
     return out("search", T("Here's what I found", "यह मिला"), f"https://www.google.com/search?q={q(raw_text)}")
 
 
+# =====================================================================================
+#  TASK MEMORY: Vaani remembers what the user is doing, asks one short question at a time,
+#  understands "haan / wahi number / Flipkart / ₹500 / badal do / rehne do" in context, and
+#  lets the user fix one detail without starting over. The state lives on the user's phone and
+#  comes back with every request (the server keeps nothing).
+# =====================================================================================
+IST = timezone(timedelta(hours=5, minutes=30))
+DV = lambda w: r"(?<![\u0900-\u097F])(?:" + w + r")(?![\u0900-\u097F])"   # whole Hindi word (\b breaks on matras)
+YES = (r"\b(haan|han|ha|haa|hanji|yes|yeah|yup|ok|okay|theek|thik|sahi|ji|bilkul|kar do|chalo|continue|aage|go ahead|"
+       r"sure|done|proceed)\b|" + DV("हाँ|हां|जी|ठीक|सही|बिल्कुल|आगे"))
+CANCEL = (r"\b(rehne do|rahne do|rehne dijiye|cancel|chhodo|chodo|chhod do|mat karo|band karo|stop|nahi chahiye|"
+          r"forget it|never ?mind|leave it)\b|रहने दो|रहने दीजिए|छोड़ो|छोड़ दो|कैंसल|मत करो|बंद करो")
+NO = r"\b(nahi|nahin|nahee|na|no|nope|mat)\b|" + DV("नहीं|नही|ना|मत")
+CHANGE = r"\b(badal do|badlo|badalna|change|edit|galat hai|sudharo)\b|बदल दो|बदलो|बदलिए|बदलना|गलत है"
+SAME_NUM = r"\b(wahi|wohi|vahi|same|that|usi|wo|woh|yahi|ye|is|isi)\s+(number|no|nambar)\b|वही नंबर|उसी नंबर|यही नंबर|ये नंबर|इस नंबर"
+
+# ---------- amounts: 500, ५००, पाँच सौ, paanch sau, dedh hazaar ----------
+NUM_WORDS = {}
+for _v, _ws in {1: "ek एक", 2: "do दो", 3: "teen tin तीन", 4: "char chaar चार", 5: "paanch panch paach पांच पाँच पाच",
+                6: "chhe chhah che chah छह छः छे", 7: "saat सात", 8: "aath आठ", 9: "nau नौ", 10: "das दस",
+                11: "gyarah gyara ग्यारह", 12: "barah bara बारह", 13: "terah तेरह", 14: "chaudah chauda चौदह",
+                15: "pandrah pandra पंद्रह पन्द्रह", 16: "solah sola सोलह", 17: "satrah satra सत्रह",
+                18: "atharah athara अठारह", 19: "unnis उन्नीस", 20: "bees bis बीस", 25: "pachchees pachis pachees पच्चीस",
+                30: "tees तीस", 40: "chalis chaalis चालीस", 50: "pachas pachaas पचास", 60: "saath साठ",
+                70: "sattar सत्तर", 75: "pachhattar पचहत्तर", 80: "assi अस्सी", 90: "nabbe नब्बे",
+                1.5: "dedh dedh डेढ़ डेढ", 2.5: "dhai dhaai ढाई"}.items():
+    for _w in _ws.split():
+        NUM_WORDS[_w] = _v
+MULT = {"sau": 100, "so": 100, "सौ": 100, "hazar": 1000, "hazaar": 1000, "hajar": 1000, "hazzar": 1000, "thousand": 1000,
+        "हज़ार": 1000, "हजार": 1000, "lakh": 100000, "lac": 100000, "लाख": 100000, "crore": 10 ** 7, "करोड़": 10 ** 7,
+        "hundred": 100}
+CURRENCY = r"^(rupaye|rupay|rupaiye|rupees|rupee|rupiya|rs|रुपये|रुपए|रुपया|रूपये)$"
+
+
+def words_amount(text):
+    toks = re.findall(r"[a-z]+|[ऀ-ॿ]+", (text or "").lower())
+    best = None
+    i = 0
+    while i < len(toks):
+        if toks[i] in NUM_WORDS or toks[i] in MULT:
+            total, cur, j, has_mult = 0, 0, i, False
+            while j < len(toks) and (toks[j] in NUM_WORDS or toks[j] in MULT):
+                w = toks[j]
+                if w in NUM_WORDS:
+                    cur += NUM_WORDS[w]
+                elif MULT[w] == 100:
+                    cur = (cur or 1) * 100
+                    has_mult = True
+                else:
+                    total += (cur or 1) * MULT[w]
+                    cur, has_mult = 0, True
+                j += 1
+            val = total + cur
+            nxt = toks[j] if j < len(toks) else ""
+            # "do" / "saath" / "nau" alone are ordinary words; count them only with sau/hazaar or "rupaye"
+            if val and (has_mult or re.match(CURRENCY, nxt)):
+                best = val
+            i = j
+        else:
+            i += 1
+    if best is None:
+        return None
+    return int(best) if best == int(best) else best
+
+
+def amount_in(text):
+    """Rupee amount in a sentence: digits (500, ५००, 5 hazaar, ₹1,250) or words (paanch sau, ढाई हज़ार)."""
+    raw = (text or "").lower().translate(DEV_DIGITS)
+    t = norm(text)
+    for src in (raw, t):
+        for m in re.finditer(r"(?:rs\.?|₹|inr)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k|hazar|hazaar|thousand|lakh|lac|हजार|हज़ार|लाख)?(?![a-z\u0900-\u097F])", src):
+            digits = m.group(1).replace(",", "")
+            if len(re.sub(r"\D", "", digits)) >= 10:   # a phone number, not money
+                continue
+            n = float(digits)
+            n *= {"k": 1e3, "hazar": 1e3, "hazaar": 1e3, "thousand": 1e3, "हजार": 1e3, "हज़ार": 1e3,
+                  "lakh": 1e5, "lac": 1e5, "लाख": 1e5}.get(m.group(2) or "", 1)
+            if n > 0:
+                return int(n) if n == int(n) else round(n, 2)
+    return words_amount(raw) or words_amount(t)
+
+
+def say_digits(num):
+    """'919876543210' -> '9 8 7 6 5, 4 3 2 1 0' so the user can catch a wrong digit."""
+    d = num[-10:] if len(num) >= 10 else num
+    return " ".join(d[:5]) + ", " + " ".join(d[5:])
+
+
+def show_num(num):
+    d = num[-10:] if len(num) >= 10 else num
+    return d[:5] + " " + d[5:]
+
+
+def number_in(text, ctx=None):
+    if re.search(SAME_NUM, (text or "").lower()) and (ctx or {}).get("num"):
+        if not re.search(r"\d{5}", (text or "").translate(DEV_DIGITS)):
+            return ctx["num"]
+    return norm_number(text) or None
+
+
+def which(hi, a, b):
+    return a if hi else b
+
+
+def reply(intent, speak, task=None, ctx=None, url=None, data=None, listen=False, options=None, app_url="auto"):
+    d = dict(data or {})
+    if listen:
+        d["options"] = options or []
+    return {"intent": intent, "speak": speak, "action": "listen" if listen else ("open_url" if url else "none"),
+            "url": url, "app_url": android_link(url) if app_url == "auto" else app_url, "data": d or None,
+            "task": task, "ctx": ctx}
+
+
+# ---------- contacts & UPI IDs saved on the phone ----------
+REQ_UPIS = contextvars.ContextVar("REQ_UPIS", default={})
+UPI_RE = r"\b([a-z0-9][a-z0-9.\-_]{1,})@([a-z][a-z0-9]{1,})\b"
+
+
+def vpa_in(text):
+    t = re.sub(r"\s*(at the rate of|at the rate|at ?rate|एट द रेट|एट)\s*", "@", (text or "").lower())
+    t = re.sub(r"\s*@\s*", "@", t)
+    m = re.search(UPI_RE, t)
+    return m.group(0) if m else None
+
+
+def name_matches(name):
+    """All saved people whose name contains this name (so two 'Ravi's can be told apart)."""
+    n = (name or "").lower().strip()
+    if not n:
+        return []
+    keys = set(all_contacts()) | set((REQ_UPIS.get() or {}))
+    ks = sound(n.split()[0]) if n.split() else ""
+    hits = [k for k in keys if k == n or n in k.split() or (len(ks) >= 3 and any(sound(w) == ks for w in k.split()))
+            or (len(n) > 3 and k.startswith(n))]
+    return sorted(set(hits))
+
+
+UPI_PKG = {"paytm": ("Paytm", "net.one97.paytm", "paytmmp"), "phonepe": ("PhonePe", "com.phonepe.app", "phonepe"),
+           "gpay": ("Google Pay", "com.google.android.apps.nbu.paisa.user", "tez"), "bhim": ("BHIM", "in.org.npci.upiapp", "upi")}
+
+
+def pay_app_in(t):
+    for k, pat in [("paytm", r"paytm|pay ?tm|पेटीएम"), ("phonepe", r"phone ?pe|फोनपे|फोन पे"),
+                   ("gpay", r"google ?pay|gpay|g pay|गूगल पे|जीपे"), ("bhim", r"\bbhim\b|भीम")]:
+        if re.search(pat, t):
+            return k
+    return None
+
+
+# ---------- travel parsing ----------
+MONTHS = {}
+for _i, _ws in enumerate(["jan january janvari जनवरी", "feb february farvari फरवरी फ़रवरी", "mar march मार्च",
+                          "apr april aprail अप्रैल", "may mai मई", "jun june joon जून", "jul july julai जुलाई",
+                          "aug august agast अगस्त", "sep sept september sitambar सितंबर सितम्बर",
+                          "oct october aktubar अक्टूबर अक्तूबर", "nov november navambar नवंबर नवम्बर",
+                          "dec december disambar दिसंबर दिसम्बर"], 1):
+    for _w in _ws.split():
+        MONTHS[_w] = _i
+MON_RE = "|".join(sorted(MONTHS, key=len, reverse=True))
+WEEKDAYS = {"monday": 0, "somvar": 0, "सोमवार": 0, "tuesday": 1, "mangalvar": 1, "मंगलवार": 1, "wednesday": 2,
+            "budhvar": 2, "बुधवार": 2, "thursday": 3, "guruvar": 3, "veervar": 3, "गुरुवार": 3, "friday": 4,
+            "shukravar": 4, "शुक्रवार": 4, "saturday": 5, "shanivar": 5, "शनिवार": 5, "sunday": 6, "ravivar": 6, "रविवार": 6}
+
+
+def _mkdate(day, mon, today):
+    y = today.year
+    try:
+        d = datetime(y, mon, day, tzinfo=IST).date()
+        if d < today:
+            d = datetime(y + 1, mon, day, tzinfo=IST).date()
+        return d
+    except ValueError:
+        return None
+
+
+def dates_in(text):
+    """All travel dates in a sentence, in order (ISO strings)."""
+    raw = (text or "").lower().translate(DEV_DIGITS)
+    s = raw + " " + norm(text)
+    today = datetime.now(IST).date()
+    out_ = []
+    m = re.search(r"\b(\d{1,2})\s*(?:se|to|-|से|till|tak)\s*(\d{1,2})\s*(?:tarikh|तारीख)?\s*(" + MON_RE + r")", s)
+    if m:
+        a, b = _mkdate(int(m.group(1)), MONTHS[m.group(3)], today), _mkdate(int(m.group(2)), MONTHS[m.group(3)], today)
+        return [x.isoformat() for x in (a, b) if x]
+    for m in re.finditer(r"\b(\d{1,2})\s*(?:st|nd|rd|th)?\s*(?:tarikh|tareekh|तारीख|of)?\s*(" + MON_RE + r")\b|\b(" + MON_RE + r")\s+(\d{1,2})\b", s):
+        day = int(m.group(1) or m.group(4))
+        mon = MONTHS[m.group(2) or m.group(3)]
+        d = _mkdate(day, mon, today)
+        if d and d.isoformat() not in out_:
+            out_.append(d.isoformat())
+    for m in re.finditer(r"\b(\d{1,2})[/.\-](\d{1,2})(?:[/.\-](\d{2,4}))?\b", raw):
+        dd, mm = int(m.group(1)), int(m.group(2))
+        if 1 <= mm <= 12 and 1 <= dd <= 31:
+            d = _mkdate(dd, mm, today)
+            if m.group(3):
+                yy = int(m.group(3)) + (2000 if len(m.group(3)) == 2 else 0)
+                try:
+                    d = datetime(yy, mm, dd).date()
+                except ValueError:
+                    d = None
+            if d and d.isoformat() not in out_:
+                out_.append(d.isoformat())
+    if not out_:
+        for pat, add in [(r"\b(parso|parson|day after tomorrow)\b|परसों", 2), (r"\b(kal|tomorrow)\b|कल", 1), (r"\b(aaj|today|tonight)\b|आज", 0)]:
+            if re.search(pat, s):
+                out_.append((today + timedelta(days=add)).isoformat())
+                break
+    if not out_:
+        m = re.search(r"\b(\d{1,2})\s*(?:tarikh|tareekh|तारीख)", s)
+        if m:
+            day = int(m.group(1))
+            mon = today.month if day >= today.day else today.month % 12 + 1
+            d = _mkdate(day, mon, today)
+            if d:
+                out_.append(d.isoformat())
+    if not out_:
+        for w, wd in WEEKDAYS.items():
+            if re.search(r"(?<![a-zऀ-ॿ])" + w + r"(?![a-zऀ-ॿ])", s):
+                ahead = (wd - today.weekday()) % 7 or 7
+                out_.append((today + timedelta(days=ahead)).isoformat())
+                break
+    return out_
+
+
+def nights_in(text):
+    s = (text or "").lower().translate(DEV_DIGITS) + " " + norm(text)
+    m = re.search(r"\b(\d{1,2})\s*(?:night|nights|raat|raaten|raatein|din|days|day|रात|दिन)\b", s)
+    if m:
+        return int(m.group(1))
+    w = words_amount(s.replace("raat", "rupaye").replace("din", "rupaye"))   # "do raat" -> 2
+    return int(w) if w and w < 31 else None
+
+
+def pax_in(text):
+    s = (text or "").lower().translate(DEV_DIGITS) + " " + norm(text)
+    if re.search(r"\b(akela|akele|akeli|sirf main|just me|only me|myself|single|ek log|1 log)\b|अकेला|अकेले|अकेली|सिर्फ मैं", s):
+        return 1
+    if re.search(r"\b(hum do|couple|husband wife|pati patni|mai aur meri|main aur meri|me and my wife)\b|हम दो|पति पत्नी", s):
+        return 2
+    m = re.search(r"\b(\d{1,2})\s*(?:log|logo|logon|people|persons?|adults?|travell?ers|yatri|guests?|jan|janon|members?|tickets?|seats?|admi|aadmi)\b|(\d{1,2})\s*(?:लोग|यात्री|जन|टिकट)", s)
+    if m:
+        return int(m.group(1) or m.group(2))
+    m = re.search(r"(?<![a-zऀ-ॿ])([a-z]+|[ऀ-ॿ]+)\s+(?:log|logon|people|adults|guests|yatri|tickets|लोग|यात्री|टिकट)\b", s)
+    if m and m.group(1) in NUM_WORDS:
+        return int(NUM_WORDS[m.group(1)])
+    return None
+
+
+def budget_in(text):
+    s = (text or "").lower().translate(DEV_DIGITS)
+    n = norm(text)
+    if re.search(r"\b(koi budget nahi|no budget|koi nahi|any budget|kitna bhi|koi bhi)\b|कोई बजट नहीं|कोई नहीं|कितना भी", s + " " + n):
+        return 0
+    b = parse_budget(n)
+    if b:
+        return b
+    m = re.search(r"(?:rs\.?|₹)?\s*(\d[\d,]*)\s*(?:(k|hazar|hazaar|thousand|हजार|हज़ार)(?![a-z]))?\s*(?:rupaye|rupees|rs|रुपये|रुपए)?\s*"
+                  r"(?:mein|me|में|tak|तक|ke andar|budget|का बजट|ka budget|max)\b", s + " ")
+    if m:
+        v = int(m.group(1).replace(",", ""))
+        return v * 1000 if m.group(2) else v
+    m = re.search(r"(?:budget|बजट)\s*(?:hai|है|of|:)?\s*(?:rs\.?|₹)?\s*(\d[\d,]*)\s*(k|hazar|hazaar|thousand)?(?![a-z])", s)
+    if m:
+        v = int(m.group(1).replace(",", ""))
+        return v * 1000 if m.group(2) else v
+    return None
+
+
+TRAVEL_STOP = set("""book booking booked karo kar karna karni karwa do dena mere mera meri liye mujhe for me a an the please
+chahiye ek one want i ticket tickets flight flights plane hawai jahaz jahaj train trains rail irctc bus buses hotel hotels
+room rooms stay manage plan aur and ka ki ke ko mein me jana jaana jaane hai hain date on tarikh log logon people budget
+under rupaye rupees rs class sleeper ac karo kara wala wali return wapas trip ticketon search dekho dikhao dhundo find
+travel tour safar yatra se to from tak kal parso aaj tomorrow today night nights raat din days adult adults person persons
+passenger passengers traveller travellers traveler travelers guest guests yatri member members seat seats""".split())
+
+
+def place_clean(s):
+    s = re.sub(r"(rs\.?|₹)?\s*\d[\d,]*\s*(k|hazar|hazaar|thousand)?", " ", s)
+    s = re.sub(r"\b(" + MON_RE + r")\b", " ", s)
+    words = [w for w in re.findall(r"[a-zऀ-ॿ]+", s) if w not in TRAVEL_STOP and w not in NUM_WORDS and w not in WEEKDAYS]
+    return " ".join(words).strip().title() or None
+
+
+def route_in(text):
+    t = norm(text)
+    m = re.search(r"\bfrom\s+(.+?)\s+to\s+(.+)", t)
+    if not m:
+        m = re.search(r"(?:^|\s)([a-zऀ-ॿ ]+?)\s+(?:se|से)\s+([a-zऀ-ॿ ]+?)(?:\s+(?:tak|ka|ki|ke|jana|jaana|jaane|on|for|kal|parso|aaj|ko)\b|\s*\d|$)", t)
+    if not m:
+        m = re.search(r"(?:^|\s)([a-zऀ-ॿ]+(?: [a-zऀ-ॿ]+)?)\s+to\s+([a-zऀ-ॿ ]+)", t)
+    if m:
+        a, b = place_clean(m.group(1)), place_clean(m.group(2))
+        if a or b:
+            return a, b
+    m = re.search(r"\bto\s+([a-zऀ-ॿ ]+)", t) or \
+        re.search(r"([a-zऀ-ॿ]+(?: [a-zऀ-ॿ]+)?)\s+(?:ka|ki|ke|jane ka|jaane ka|ke liye)\s+(?:flight|train|ticket|hotel|bus|trip)", t)
+    if m:
+        return None, place_clean(m.group(1))
+    return None, None
+
+
+CLASSES = [("1A", r"\b(1a|first ac|first class)\b"), ("2A", r"\b(2a|2 ?ac|second ac|two ac)\b"), ("3A", r"\b(3a|3 ?ac|third ac|three ac)\b"),
+           ("SL", r"\b(sleeper|sl)\b|स्लीपर"), ("CC", r"\b(chair car|cc)\b"), ("2S", r"\b(general|2s|second sitting)\b"),
+           ("Economy", r"\b(economy)\b"), ("Business", r"\b(business)\b")]
+AIRLINES = ["indigo", "air india", "akasa", "spicejet", "vistara", "air india express"]
+
+
+def nice_date(iso, hi):
+    if not iso:
+        return ""
+    d = datetime.fromisoformat(iso)
+    hm = ["", "जनवरी", "फरवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर"]
+    return f"{d.day} {hm[d.month]}" if hi else d.strftime("%d %b").lstrip("0")
+
+
+# ---------- the questions each task asks (one at a time) ----------
+Q = {
+    "pay.payee": ("किसे पैसे भेजने हैं?", "Who should I send the money to?"),
+    "pay.amount": ("कितने रुपये?", "How many rupees?"),
+    "pay.vpa": ("{who} की UPI ID क्या है? जैसे ravi@paytm। या बोलिए 'ऐप में खुद चुनूँगा'।",
+                "What is {who}'s UPI ID? Like ravi@paytm. Or say 'I'll pick in the app'."),
+    "pay.pick": ("कौन से {name}? {opts}", "Which {name}? {opts}"),
+    "save.number": ("कौन सा नंबर सेव करूँ? नंबर बोलिए।", "Which number should I save? Please say it."),
+    "save.name": ("नंबर {digits}। इसे किस नाम से सेव करूँ?", "Number {digits}. What name should I save it as?"),
+    "check.number": ("कौन सा नंबर जाँचूँ? नंबर बोलिए।", "Which number should I check? Please say it."),
+    "check.go": ("Truecaller पर नाम और रिपोर्ट देखकर बताइए, नंबर ठीक लगा? आगे बढ़ूँ?",
+                 "Look at the name and reports on Truecaller. Did the number look okay? Shall I continue?"),
+    "check.unsure": ("नंबर की पुष्टि नहीं हुई। फिर भी आगे बढ़ूँ?", "The number is not verified. Continue anyway?"),
+    "scam.message": ("वह मैसेज Vaani को शेयर कीजिए, यहाँ चिपकाइए, या पढ़कर सुनाइए।",
+                     "Share that message with Vaani, paste it here, or read it aloud to me."),
+    "shop.app": ("किस ऐप पर देखना है?", "Which app should I search on?"),
+    "travel.to": ("कहाँ जाना है?", "Where do you want to go?"),
+    "travel.frm": ("कहाँ से जाना है?", "Where will you start from?"),
+    "travel.date": ("किस तारीख को जाना है?", "On which date?"),
+    "travel.ret": ("वापसी किस तारीख को है?", "What is the return date?"),
+    "travel.pax": ("कितने लोग जा रहे हैं?", "How many people are travelling?"),
+    "travel.budget": ("बजट कितना है? न हो तो 'कोई बजट नहीं' बोलिए।", "What's the budget? Say 'no budget' if none."),
+    "travel.cls": ("कौन सी क्लास? स्लीपर, 3AC, 2AC या जनरल?", "Which class? Sleeper, 3AC, 2AC or general?"),
+    "travel.air": ("कोई एयरलाइन पसंद है? न हो तो 'कोई भी' बोलिए।", "Any airline preference? Say 'any' if not."),
+    "travel.city": ("किस शहर में होटल चाहिए?", "In which city do you need the hotel?"),
+    "travel.cin": ("किस तारीख से रुकना है (चेक-इन)?", "Check-in date?"),
+    "travel.cout": ("कब तक रुकना है (चेक-आउट)? या कितनी रातें?", "Check-out date? Or how many nights?"),
+    "travel.guests": ("कितने लोग रुकेंगे?", "How many guests?"),
+    "travel.basis": ("₹{b} एक रात का है या पूरे रुकने का?", "Is ₹{b} per night or for the whole stay?"),
+    "repo.name": ("Repository का नाम क्या रखूँ?", "What should the repository be called?"),
+    "repo.vis": ("Public रखूँ या Private?", "Public or private?"),
+    "change": ("क्या बदलूँ? {opts}", "What should I change? {opts}"),
+}
+OPTS = {
+    "shop.app": (["Flipkart", "Amazon", "Myntra", "Meesho", "Google"], ["Flipkart", "Amazon", "Myntra", "Meesho", "Google"]),
+    "pay.vpa": (["ऐप में खुद चुनूँगा"], ["I'll pick in the app"]),
+    "check.go": (["हाँ, ठीक है", "नहीं", "पता नहीं"], ["Yes, looks fine", "No", "Not sure"]),
+    "check.unsure": (["हाँ, आगे बढ़ो", "नहीं, रुको"], ["Yes, continue", "No, stop"]),
+    "scam.message": (["📋 चिपकाऊँगा", "🎤 पढ़कर सुनाऊँगा"], ["📋 I'll paste it", "🎤 I'll read it"]),
+    "travel.budget": (["कोई बजट नहीं"], ["No budget"]),
+    "travel.cls": (["Sleeper", "3AC", "2AC", "General"], ["Sleeper", "3AC", "2AC", "General"]),
+    "travel.air": (["कोई भी", "IndiGo", "Air India"], ["Any", "IndiGo", "Air India"]),
+    "travel.pax": (["अकेला", "2 लोग", "3 लोग", "4 लोग"], ["Just me", "2 people", "3 people", "4 people"]),
+    "travel.basis": (["एक रात का", "पूरे रुकने का"], ["Per night", "Whole stay"]),
+    "repo.vis": (["Public", "Private"], ["Public", "Private"]),
+}
+SLOT_NAMES = {  # for "badal do" -> which detail?
+    "pay": [("payee", "नाम", "name"), ("amount", "रकम", "amount"), ("app", "ऐप", "app")],
+    "save": [("number", "नंबर", "number"), ("name", "नाम", "name")],
+    "shop": [("query", "सामान", "item"), ("app", "ऐप", "app")],
+    "travel": [("frm", "कहाँ से", "from"), ("to", "कहाँ तक", "to"), ("date", "तारीख", "date"), ("pax", "लोग", "people"),
+               ("budget", "बजट", "budget"), ("city", "शहर", "city"), ("cin", "चेक-इन", "check-in"), ("cout", "चेक-आउट", "check-out")],
+    "repo": [("name", "नाम", "name"), ("vis", "public/private", "public/private")],
+}
+
+
+def ask_q(task, slot, hi, ctx, extra=None, **fmt):
+    task["need"] = slot
+    key = f"{task['k']}.{slot}" if f"{task['k']}.{slot}" in Q else slot
+    qh, qe = Q[key]
+    text = (qh if hi else qe).format(**fmt) if fmt else (qh if hi else qe)
+    opts = list((OPTS.get(key) or ([], []))[0 if hi else 1])
+    if extra:
+        opts = extra
+    return reply("task", text, task=task, ctx=ctx, listen=True, options=opts[:5])
+
+
+def start_task(task, ctx, hi, text=""):
+    task.setdefault("s", {})
+    return step(task, ctx, hi)
+
+
+# ---------- PAY ----------
+def pay_fill(task, text, ctx):
+    s, t = task["s"], fix_mishear(norm(text))
+    a = amount_in(text)
+    if a:
+        s["amount"] = a
+    app_ = pay_app_in(t + " " + text.lower())
+    if app_:
+        s["app"] = app_
+    v = vpa_in(text)
+    if v:
+        s["vpa"] = v
+    m = re.search(r"^(.*?)\s+(?:ko|को)(?=\s|$)", text.lower().strip()) or re.search(r"^(.*?)\s+(?:ko|को)(?=\s|$)", t)
+    if not m:
+        m = re.search(r"\bto\s+([a-zऀ-ॿ][a-zऀ-ॿ ]*?)(?:\s+(?:on|via|using|through|by|from|with|se|rs|₹|\d)\b|\s*$)", t)
+    if not m:
+        m = re.search(r"\b(?:pay|send|bhejo)\s+([a-z\u0900-\u097F][a-z\u0900-\u097F ]*?)\s+(?:rs\.?\s*|₹\s*)?\d", t)
+    if m:
+        name = m.group(1)
+        name = re.sub(r"(rs\.?|₹)?\s*[\d०-९][\d,.०-९]*", " ", name)
+        name = re.sub(r"\b(paytm|phonepe|phone pe|gpay|google pay|bhim|upi|se|pe|par|from|using|via|send|pay|transfer|please|"
+                      r"vaani|mujhe|main|mai|aaj|abhi|rupaye|rupees|rupee|rs|paise|paisa|money|the|a|ek)\b|पेटीएम|से", " ", name)
+        name = re.sub(r"\b(" + "|".join(sorted(NUM_WORDS, key=len, reverse=True)) + r"|sau|hazar|hazaar|सौ|हज़ार|हजार)\b", " ", name)
+        name = re.sub(UPI_RE, " ", name)
+        name = re.sub(r"\s+", " ", name).strip(" ,.")
+        if name and name not in NAME_STOP:
+            s["payee"] = name
+    if task.get("need") == "payee" and not s.get("payee"):
+        guess = re.sub(r"\s+", " ", re.sub(r"\b(ko|को|ka|ki|ke|hai|है|bhai|ji)\b", " ", text.lower())).strip(" .,")
+        if guess and len(guess.split()) <= 4 and not re.search(r"\d", guess):
+            s["payee"] = guess
+    if task.get("need") == "pick":
+        for k in task.get("cands", []):
+            if k in t or k in text.lower() or any(w in t.split() for w in k.split()[1:]):
+                s["payee"], s["picked"] = k, True
+        m = re.search(r"\b(pehla|pehle|first|1|ek|pahla)\b|पहला|पहले", t + " " + text)
+        if m and task.get("cands"):
+            s["payee"], s["picked"] = task["cands"][0], True
+        m = re.search(r"\b(dusra|doosra|dusre|second|2)\b|दूसरा|दूसरे", t + " " + text)
+        if m and len(task.get("cands", [])) > 1:
+            s["payee"], s["picked"] = task["cands"][1], True
+    if task.get("need") == "vpa" and re.search(r"khud|khud hi|myself|app (me|mein)|in the app|पिक|खुद|ऐप में", t + " " + text.lower()):
+        s["manual"] = True
+
+
+def pay_step(task, ctx, hi):
+    s = task["s"]
+    if not s.get("payee"):
+        return ask_q(task, "payee", hi, ctx)
+    if not s.get("amount"):
+        return ask_q(task, "amount", hi, ctx)
+    if not s.get("vpa") and not s.get("manual"):
+        upis = REQ_UPIS.get() or {}
+        cands = name_matches(s["payee"])
+        if len(cands) > 1 and not s.get("picked"):
+            task["cands"] = cands[:4]
+            pretty = ", ".join(c.title() for c in cands[:4])
+            return ask_q(task, "pick", hi, ctx, extra=[c.title() for c in cands[:4]], name=s["payee"].title(), opts=pretty)
+        if len(cands) == 1:
+            s["payee"] = cands[0]
+        if upis.get(s["payee"]):
+            s["vpa"] = upis[s["payee"]]
+        else:   # never guess a UPI ID from a name or phone number
+            return ask_q(task, "vpa", hi, ctx, who=s["payee"].title() if s["payee"].isascii() else s["payee"])
+    return pay_ready(task, ctx, hi)
+
+
+def pay_ready(task, ctx, hi):
+    s = task["s"]
+    who = s["payee"].title() if s["payee"].isascii() else s["payee"]
+    amt = s["amount"]
+    app_key = s.get("app")
+    name, pkg, scheme = UPI_PKG.get(app_key, ("UPI ऐप" if hi else "UPI app", None, None))
+    alts = []
+    if s.get("vpa"):
+        qs = f"pa={q(s['vpa'], safe='@')}&pn={q(who)}&am={amt}&cu=INR&tn={q('Vaani')}"
+        url = f"upi://pay?{qs}"
+        app_url = f"intent://pay?{qs}#Intent;scheme=upi;" + (f"package={pkg};" if pkg else "") + "end"
+        alts.append({"label": "दूसरा UPI ऐप चुनें" if hi else "Choose another UPI app", "app_url": f"intent://pay?{qs}#Intent;scheme=upi;end", "url": url})
+    else:   # no UPI ID: open the app itself; the user picks the person there (amount can't be pre-filled)
+        if not pkg:
+            app_key, (name, pkg, scheme) = "gpay", UPI_PKG["gpay"]
+        url = f"https://play.google.com/store/apps/details?id={pkg}"
+        app_url = f"intent://#Intent;scheme={scheme};package={pkg};end"
+        for k, (n2, p2, sc2) in UPI_PKG.items():
+            if k != app_key and k != "bhim":
+                alts.append({"label": n2, "app_url": f"intent://#Intent;scheme={sc2};package={p2};end", "url": None})
+    store = f"https://play.google.com/store/apps/details?id={pkg}" if pkg else None
+    btn = f"{who} को ₹{fmt_inr(amt)} · {name} खोलें" if hi else f"₹{fmt_inr(amt)} to {who} · Open {name}"
+    if s.get("vpa"):
+        speak = which(hi, f"{who} को {fmt_inr(amt)} रुपये। नीचे '{name} खोलें' दबाइए। वहाँ नाम और रकम देखकर PIN खुद डालिए। Vaani कभी PIN नहीं पूछेगी।",
+                      f"{fmt_inr(amt)} rupees to {who}. Tap 'Open {name}' below. Check the name and amount there and enter your PIN yourself. Vaani will never ask for your PIN.")
+    else:
+        speak = which(hi, f"{who} को {fmt_inr(amt)} रुपये। नीचे '{name} खोलें' दबाइए, वहाँ {who} को चुनकर {fmt_inr(amt)} डालिए और PIN खुद डालिए।",
+                      f"{fmt_inr(amt)} rupees to {who}. Tap 'Open {name}', pick {who} there, enter {fmt_inr(amt)} and type your PIN yourself.")
+    task["need"] = "ready"   # stays open so "nahi, 300" or "PhonePe se" can still correct it; "haan" never pays
+    data = {"card": "pay", "payee": who, "amount": fmt_inr(amt), "app": name, "button": btn, "open_url": url, "open_app_url": app_url,
+            "prefilled": bool(s.get("vpa")), "vpa": s.get("vpa"), "alts": alts, "store_url": store,
+            "fail": f"{name} नहीं खुला" if hi else f"{name} didn't open"}
+    if s.get("vpa") and s.get("vpa_new"):
+        data["save_upi"] = {"name": s["payee"], "vpa": s["vpa"]}
+    return reply("pay", speak, task=task, ctx=ctx, data=data)
+
+
+# ---------- SAVE CONTACT ----------
+def vcard(name, num):
+    return f"BEGIN:VCARD\nVERSION:3.0\nFN:{name}\nTEL;TYPE=CELL:+{num}\nEND:VCARD\n"
+
+
+def save_step(task, ctx, hi):
+    s = task["s"]
+    if not s.get("number"):
+        return ask_q(task, "number", hi, ctx)
+    if not s.get("name"):
+        return ask_q(task, "name", hi, ctx, digits=say_digits(s["number"]))
+    return save_done(task, ctx, hi)
+
+
+def save_done(task, ctx, hi, then=None):
+    s = task["s"]
+    name, num = s["name"], s["number"]
+    nm = name.title() if name.isascii() else name
+    ctx = dict(ctx or {}, who=name, num=num)
+    speak = which(hi, f"{nm} — {say_digits(num)} — Vaani में सेव हो गया। फ़ोन की कॉन्टैक्ट लिस्ट में भी चाहिए तो 'फ़ोन में जोड़ें' दबाइए।",
+                  f"Saved {nm}, {say_digits(num)}, in Vaani. To add it to your phone's contacts too, tap 'Add to phone'.")
+    data = {"card": "contact", "name": nm, "number": show_num(num), "save_contact": {"name": name.lower(), "number": num},
+            "vcf": vcard(nm, num), "vcf_name": re.sub(r"[^A-Za-z0-9ऀ-ॿ]+", "_", nm) + ".vcf"}
+    return reply("save", speak, task=then, ctx=ctx, data=data)
+
+
+# ---------- NUMBER CHECK (+ chained steps) ----------
+def check_card(num, hi):
+    url = f"https://www.truecaller.com/search/in/{num[-10:]}"
+    return {"card": "caller", "number": show_num(num), "lookup_url": url,
+            "status": "जाँच नहीं हुई (unverified)" if hi else "Not verified",
+            "note": which(hi, "Vaani Truecaller का नतीजा खुद नहीं देख सकती। वहाँ दिखने वाला नाम और spam रिपोर्ट लोगों की दी हुई जानकारी है। अगर कोई रिपोर्ट नहीं है, तब भी नंबर पक्का सुरक्षित नहीं है।",
+                          "Vaani can't see Truecaller's result itself. The name and spam reports there come from other users. No reports does not mean the number is safe."),
+            "label": "Truecaller पर देखें" if hi else "Look up on Truecaller"}
+
+
+def chain_step(task, ctx, hi):
+    s = task["s"]
+    steps = task.setdefault("steps", [])
+    if not s.get("number"):
+        r = ask_q(dict(task, k="check"), "number", hi, ctx)
+        task["need"] = "number"
+        r["task"] = task
+        return r
+    ctx = dict(ctx or {}, num=s["number"])
+    while steps:
+        st = steps[0]
+        if st == "check":
+            if not s.get("checked"):
+                s["checked"] = "shown"
+                task["need"] = "go" if len(steps) > 1 else None
+                data = check_card(s["number"], hi)
+                if len(steps) > 1:
+                    qh, qe = Q["check.go"]
+                    sp = which(hi, f"नंबर {say_digits(s['number'])}। Vaani इसे खुद नहीं जाँच सकती, इसलिए Truecaller पर खोलने का बटन दे रही हूं। " + qh,
+                               f"Number {say_digits(s['number'])}. Vaani can't verify it by itself, so here is a Truecaller button. " + qe)
+                    return reply("task", sp, task=task, ctx=ctx, data=data, listen=True, options=OPTS["check.go"][0 if hi else 1])
+                steps.pop(0)
+                return reply("check", which(hi, f"नंबर {say_digits(s['number'])}। Vaani इसे खुद नहीं जाँच सकती। Truecaller पर देखिए, और याद रखिए: कोई रिपोर्ट न हो तब भी नंबर पक्का सुरक्षित नहीं है।",
+                                            f"Number {say_digits(s['number'])}. Vaani can't verify it itself. Check it on Truecaller, and remember: no reports doesn't mean it's safe."),
+                             task=None, ctx=ctx, data=data)
+            if s.get("checked") in ("ok", "unsure_ok"):
+                steps.pop(0)
+                continue
+            return None
+        if st == "save":
+            if not s.get("name"):
+                r = ask_q(dict(task, k="save"), "name", hi, ctx, digits=say_digits(s["number"]))
+                task["need"] = "name"
+                r["task"] = task
+                return r
+            steps.pop(0)
+            rest = dict(task) if steps else None
+            res = save_done({"k": "save", "s": {"name": s["name"], "number": s["number"]}}, ctx, hi, then=None)
+            if steps:   # do the WhatsApp step in the same turn, as a tap target
+                wa = wa_draft(s.get("name"), s["number"], s.get("text") or "", hi)
+                res["speak"] = res["speak"].split("।")[0] + "। " + wa["speak"] if hi else res["speak"].split(".")[0] + ". " + wa["speak"]
+                res["data"]["wa"] = wa["data"]
+                steps.clear()
+            return res
+        if st == "wa":
+            steps.pop(0)
+            wa = wa_draft(s.get("name"), s["number"], s.get("text") or "", hi)
+            return reply("whatsapp", wa["speak"], task=None, ctx=ctx, data={"card": "wa", **wa["data"]})
+    return reply("chat", which(hi, "हो गया।", "Done."), task=None, ctx=ctx)
+
+
+def wa_draft(name, num, text, hi):
+    url = f"https://wa.me/{num}" + (f"?text={q(text)}" if text else "")
+    who = (name or show_num(num))
+    who = who.title() if who.isascii() else who
+    if text:
+        sp = which(hi, f"'{text}' तैयार है। भेजने के लिए WhatsApp में Send दबाएँ।", f"'{text}' is ready. Tap Send in WhatsApp to send it.")
+    else:
+        sp = which(hi, f"{who} की चैट खोलने के लिए नीचे बटन दबाइए।", f"Tap below to open {who}'s chat.")
+    return {"speak": sp, "data": {"wa_url": url, "wa_app_url": android_link(url), "wa_label": (f"WhatsApp पर {who}" if hi else f"WhatsApp {who}"), "text": text}}
+
+
+# ---------- SHOP ----------
+SHOP_APPS = {"flipkart": "Flipkart", "amazon": "Amazon", "myntra": "Myntra", "meesho": "Meesho", "google": "Google", "blinkit": "Blinkit", "ajio": "AJIO"}
+
+
+def shop_urls(app_, query, budget):
+    term = query + (f" under {budget}" if budget else "")
+    return {"flipkart": f"https://www.flipkart.com/search?q={q(term)}",
+            "amazon": f"https://www.amazon.in/s?k={q(query)}" + (f"&rh=p_36%3A-{budget * 100}" if budget else ""),
+            "myntra": f"https://www.myntra.com/{q(re.sub(r'[^a-z0-9]+', '-', query.lower()).strip('-'))}" + (f"?rawQuery={q(query)}" ),
+            "meesho": f"https://www.meesho.com/search?q={q(term)}", "ajio": f"https://www.ajio.com/search/?text={q(query)}",
+            "blinkit": f"https://blinkit.com/s/?q={q(query)}", "google": f"https://www.google.com/search?tbm=shop&q={q(term)}"}[app_]
+
+
+def shop_step(task, ctx, hi):
+    s = task["s"]
+    if not s.get("query"):
+        task["need"] = "query"
+        return reply("task", which(hi, "क्या ढूँढना है?", "What should I look for?"), task=task, ctx=ctx, listen=True)
+    if not s.get("app"):
+        return ask_q(task, "app", hi, ctx)
+    name = SHOP_APPS[s["app"]]
+    url = shop_urls(s["app"], s["query"], s.get("budget"))
+    web = url
+    bud = s.get("budget")
+    speak = which(hi, f"{name} पर '{s['query']}'" + (f", {fmt_inr(bud)} रुपये तक" if bud else "") + " दिखा रही हूं।",
+                  f"Showing '{s['query']}'" + (f" under {fmt_inr(bud)} rupees" if bud else "") + f" on {name}.")
+    ctx = dict(ctx or {}, svc=s["app"])
+    res = reply("shop", speak, task=None, ctx=ctx, url=url)
+    res["data"] = {"web_url": web, "label": name}
+    return res
+
+
+# ---------- TRAVEL ----------
+def travel_fill(task, text, ctx):
+    s, t, need = task["s"], fix_mishear(norm(text)), task.get("need")
+    ds = dates_in(text)
+    kind = s.get("kind")
+    if ds:
+        if kind == "hotel":
+            if need == "cout" and s.get("cin"):
+                s["cout"] = ds[0]
+            else:
+                s["cin"] = ds[0]
+                if len(ds) > 1:
+                    s["cout"] = ds[1]
+        else:
+            if need == "ret" and s.get("date"):
+                s["ret"] = ds[0]
+            else:
+                s["date"] = ds[0]
+                if len(ds) > 1:
+                    s["ret"] = ds[1]
+    n = nights_in(text)
+    if kind == "hotel" and n and s.get("cin") and need in ("cout", None):
+        s["cout"] = (datetime.fromisoformat(s["cin"]) + timedelta(days=n)).date().isoformat()
+    p = pax_in(text)
+    if p:
+        s["guests" if kind == "hotel" else "pax"] = p
+    b = budget_in(text)
+    if b is not None and (b == 0 or b >= 100):
+        s["budget"] = b
+    elif need == "budget":
+        a = amount_in(text)
+        if a and a >= 100:
+            s["budget"] = a
+    if need == "basis" or s.get("budget"):
+        if re.search(r"\b(per night|ek raat|1 raat|night ka|raat ka|har raat|daily)\b|एक रात|रात का|हर रात", t + " " + text.lower()):
+            s["basis"] = "night"
+        elif re.search(r"\b(total|poore|pure|whole|sab milake|pura|poora)\b|पूरे|कुल|पूरा", t + " " + text.lower()):
+            s["basis"] = "total"
+    for code, pat in CLASSES:
+        if re.search(pat, t):
+            s["cls"] = code
+    al = next((a for a in AIRLINES if a in t), None)
+    if al:
+        s["air"] = al.title()
+    elif need == "air" and re.search(r"\b(koi bhi|any|kuch bhi|nahi|no)\b|कोई भी", t + " " + text.lower()):
+        s["air"] = "any"
+    if need == "cls" and not s.get("cls") and re.search(r"\b(koi bhi|any)\b|कोई भी", t + " " + text.lower()):
+        s["cls"] = "any"
+    frm, to = route_in(text)
+    if kind == "hotel":
+        if need == "city" or (to and not s.get("city")):
+            city = to or place_clean(t)
+            if city:
+                s["city"] = city
+    else:
+        if frm:
+            s["frm"] = frm
+        if to:
+            s["to"] = to
+        if need in ("to", "frm") and not (frm or to):
+            pc = place_clean(t)
+            if pc:
+                s[need] = pc
+        if kind == "combo" and s.get("to"):
+            s["city"] = s["to"]
+
+
+def travel_step(task, ctx, hi):
+    s = task["s"]
+    k = s.get("kind", "flight")
+    if k == "hotel":
+        order = ["city", "cin", "cout", "guests", "budget"]
+    elif k == "combo":
+        order = ["to", "frm", "date", "ret", "pax"]
+    elif k == "train":
+        order = ["to", "frm", "date", "pax", "cls"]
+    elif k == "bus":
+        order = ["to", "frm", "date", "pax"]
+    else:
+        order = ["to", "frm", "date", "pax", "budget", "air"]
+    for slot in order:
+        if s.get(slot) in (None, ""):
+            return ask_q(task, slot, hi, ctx)
+    if k == "hotel" and s.get("budget") and not s.get("basis"):
+        return ask_q(task, "basis", hi, ctx, b=fmt_inr(s["budget"]))
+    return travel_done(task, ctx, hi)
+
+
+def travel_done(task, ctx, hi):
+    s = task["s"]
+    k = s.get("kind", "flight")
+    links, lines = [], []
+    pax = s.get("pax") or s.get("guests") or 1
+    if k in ("flight", "combo"):
+        qtxt = f"Flights from {s['frm']} to {s['to']} on {s['date']}" + (f" returning {s['ret']}" if s.get("ret") else "") + f" for {pax} adults"
+        if s.get("air") and s["air"] != "any":
+            qtxt += f" {s['air']}"
+        links.append({"label": "Google Flights", "url": "https://www.google.com/travel/flights?q=" + q(qtxt)})
+        lines.append(which(hi, f"✈️ {s['frm']} → {s['to']}, {nice_date(s['date'], hi)}" + (f", वापसी {nice_date(s.get('ret'), hi)}" if s.get("ret") else "") + f", {pax} यात्री",
+                           f"✈️ {s['frm']} → {s['to']}, {nice_date(s['date'], hi)}" + (f", back {nice_date(s.get('ret'), hi)}" if s.get("ret") else "") + f", {pax} " + ("person" if pax == 1 else "people")))
+    if k in ("hotel", "combo"):
+        city = s.get("city") or s.get("to")
+        cin = s.get("cin") or s.get("date")
+        cout = s.get("cout") or s.get("ret")
+        nights = max(1, (datetime.fromisoformat(cout) - datetime.fromisoformat(cin)).days) if cin and cout else 1
+        per_night = None
+        if k == "hotel" and s.get("budget"):
+            per_night = s["budget"] if s.get("basis") == "night" else max(500, s["budget"] // nights)
+        bk = f"https://www.booking.com/searchresults.html?ss={q(city)}&checkin={cin}&checkout={cout}&group_adults={s.get('guests') or pax}&no_rooms=1"
+        if per_night:
+            bk += f"&nflt={q(f'price=INR-min-{per_night}-1')}"
+        links.append({"label": "Booking.com", "url": bk})
+        links.append({"label": "Google Hotels", "url": "https://www.google.com/search?q=" + q(f"hotels in {city} {cin} to {cout}")})
+        lines.append(which(hi, f"🏨 {city}, {nice_date(cin, hi)} – {nice_date(cout, hi)} ({nights} रात), {s.get('guests') or pax} लोग" + (f", ₹{fmt_inr(per_night)}/रात तक" if per_night else ""),
+                           f"🏨 {city}, {nice_date(cin, hi)} – {nice_date(cout, hi)} ({nights} nights), {s.get('guests') or pax} guests" + (f", up to ₹{fmt_inr(per_night)}/night" if per_night else "")))
+    if k == "train":
+        links.append({"label": "IRCTC", "url": "https://www.irctc.co.in/nget/train-search"})
+        links.append({"label": "Google", "url": "https://www.google.com/search?q=" + q(f"trains from {s['frm']} to {s['to']} on {s['date']}")})
+        lines.append(which(hi, f"🚆 {s['frm']} → {s['to']}, {nice_date(s['date'], hi)}, {pax} यात्री" + (f", {s['cls']}" if s.get("cls") not in (None, "any") else ""),
+                           f"🚆 {s['frm']} → {s['to']}, {nice_date(s['date'], hi)}, {pax} " + ("person" if pax == 1 else "people") + (f", {s['cls']}" if s.get("cls") not in (None, "any") else "")))
+    if k == "bus":
+        slug = lambda x: re.sub(r"[^a-z0-9]+", "-", (x or "").lower()).strip("-")
+        links.append({"label": "redBus", "url": f"https://www.redbus.in/bus-tickets/{slug(s['frm'])}-to-{slug(s['to'])}"})
+        lines.append(f"🚌 {s['frm']} → {s['to']}, {nice_date(s['date'], hi)}, {pax}")
+    bud = s.get("budget")
+    if bud:
+        lines.append(which(hi, f"💰 बजट: ₹{fmt_inr(bud)}" + (" (फ्लाइट + होटल मिलाकर)" if k == "combo" else (" (एक रात)" if s.get("basis") == "night" else "")),
+                           f"💰 Budget: ₹{fmt_inr(bud)}" + (" (flight + hotel together)" if k == "combo" else (" (per night)" if s.get("basis") == "night" else ""))))
+    warn = which(hi, "दाम और सीटें Vaani ने जाँची नहीं हैं (असली दाम उसी साइट पर दिखेंगे)। बुकिंग और भुगतान उसी साइट या ऐप में होगा।",
+                 "Vaani has not verified prices or availability (the site shows the real price). Booking and payment happen inside that site or app.")
+    if k == "combo" and bud:
+        warn += which(hi, f" दोनों का कुल दाम ₹{fmt_inr(bud)} से ज़्यादा न हो, ये ध्यान रखिए।", f" Keep the two together under ₹{fmt_inr(bud)}.")
+    speak = which(hi, "सब जानकारी मिल गई। " + "। ".join(lines[:2]).replace("✈️ ", "").replace("🏨 ", "").replace("🚆 ", "").replace("💰 ", "") + "। नीचे से विकल्प देखिए। " + warn,
+                  "Got everything. " + ". ".join(lines[:2]).replace("✈️ ", "").replace("🏨 ", "").replace("🚆 ", "").replace("💰 ", "") + ". See the options below. " + warn)
+    return reply("travel", speak, task=None, ctx=ctx, data={"card": "travel", "lines": lines, "links": links, "warn": warn,
+                                                             "title": {"flight": "फ्लाइट" if hi else "Flight", "hotel": "होटल" if hi else "Hotel",
+                                                                       "combo": "फ्लाइट + होटल" if hi else "Flight + hotel", "train": "ट्रेन" if hi else "Train",
+                                                                       "bus": "बस" if hi else "Bus"}[k]})
+
+
+# ---------- GITHUB repo ----------
+def gh_client():
+    return os.getenv("GITHUB_CLIENT_ID", "").strip()
+
+
+def repo_step(task, ctx, hi, token):
+    s = task["s"]
+    if not s.get("name"):
+        return ask_q(task, "name", hi, ctx)
+    if not s.get("vis"):
+        return ask_q(task, "vis", hi, ctx)
+    if not token:
+        if not gh_client():
+            url = f"https://github.com/new?name={q(s['name'])}&visibility={s['vis']}"
+            return reply("repo", which(hi, f"GitHub से जुड़ना अभी सेट नहीं है। इसलिए '{s['name']}' नाम भरकर GitHub का New repository पेज खोल रही हूं। वहाँ Create दबाइए। Repo तभी बनेगा।",
+                                       f"GitHub sign-in isn't set up yet, so I'm opening GitHub's New repository page with '{s['name']}' filled in. Tap Create there; it isn't created until you do."),
+                         task=None, ctx=dict(ctx, svc="github"), url=url, app_url=None)
+        import httpx
+        try:
+            r = httpx.post("https://github.com/login/device/code", data={"client_id": gh_client(), "scope": "repo"},
+                           headers={"Accept": "application/json"}, timeout=6).json()
+            task["need"] = "_auth"
+            return reply("task", which(hi, f"पहले अपना GitHub जोड़ना होगा। नीचे बटन दबाइए और यह कोड डालिए: {' '.join(r['user_code'])}।",
+                                       f"First connect your GitHub. Tap the button below and enter this code: {r['user_code']}."),
+                         task=task, ctx=ctx, data={"card": "gh_auth", "code": r["user_code"], "verify_url": r["verification_uri"],
+                                                   "device_code": r["device_code"], "interval": r.get("interval", 5)})
+        except Exception as e:
+            print("github device flow failed:", e)
+            return reply("repo", which(hi, "GitHub से अभी जुड़ नहीं पाई। Repo नहीं बना। थोड़ी देर बाद फिर कोशिश कीजिए।",
+                                       "Couldn't reach GitHub right now. The repo was not created. Please try again later."), task=task, ctx=ctx)
+    import httpx
+    try:
+        r = httpx.post("https://api.github.com/user/repos", json={"name": s["name"], "private": s["vis"] == "private"},
+                       headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}, timeout=8)
+    except Exception as e:
+        print("github create failed:", e)
+        return reply("repo", which(hi, "GitHub से जवाब नहीं आया। Repo बना या नहीं, पक्का नहीं है। GitHub खोलकर देख लीजिए।",
+                                   "GitHub didn't answer, so I can't confirm the repo was created. Please check on GitHub."),
+                     task=None, ctx=ctx, url="https://github.com/new", app_url=None)
+    if r.status_code == 201:
+        u = r.json()["html_url"]
+        return reply("repo", which(hi, f"GitHub ने '{s['name']}' बना दिया।", f"GitHub created '{s['name']}'."),
+                     task=None, ctx=dict(ctx, svc="github"), data={"card": "answer", "question": "GitHub", "answer": u, "more_url": u,
+                                                                   "more_label": "Repo खोलें" if hi else "Open repo"})
+    if r.status_code == 422:
+        s.pop("name", None)
+        return reply("task", which(hi, f"'{task['s'].get('old', '')}' इस नाम का repo पहले से है, या नाम सही नहीं है। कोई दूसरा नाम बोलिए।".replace("''", ""),
+                                   "A repo with that name already exists or the name isn't allowed. Please say another name."),
+                     task=dict(task, need="name"), ctx=ctx, listen=True)
+    if r.status_code in (401, 403):
+        return reply("repo", which(hi, "GitHub की अनुमति खत्म हो गई है। फिर से जोड़ना होगा। Repo नहीं बना।",
+                                   "GitHub permission expired. Please connect again. The repo was not created."),
+                     task=dict(task, need="vis"), ctx=ctx, data={"gh_logout": True})
+    return reply("repo", which(hi, f"GitHub ने मना किया ({r.status_code})। Repo नहीं बना।", f"GitHub refused ({r.status_code}). The repo was not created."),
+                 task=None, ctx=ctx)
+
+
+# ---------- the dispatcher ----------
+def step(task, ctx, hi, token=None):
+    k = task["k"]
+    if k == "pay":
+        return pay_step(task, ctx, hi)
+    if k == "save":
+        return save_step(task, ctx, hi)
+    if k == "chain":
+        return chain_step(task, ctx, hi)
+    if k == "shop":
+        return shop_step(task, ctx, hi)
+    if k == "travel":
+        return travel_step(task, ctx, hi)
+    if k == "repo":
+        return repo_step(task, ctx, hi, token)
+    if k == "scam":
+        return ask_q(task, "message", hi, ctx)
+    return None
+
+
+def new_request(text, ctx):
+    """True when the reply is clearly a fresh command, not an answer to the open question."""
+    if detect_task(text, ctx):
+        return True
+    p = rule_parse(text)
+    return bool(p) and p.get("intent") not in ("search", "chat", "clarify", "open_url") or \
+        bool(re.search(ASK_TRIGGER, fix_mishear(norm(text)) + " " + text))
+
+
+def continue_task(task, text, ctx, hi, token=None):
+    """Use the reply in the context of the open task. Returns None if the reply is really a new request."""
+    k, need, s = task["k"], task.get("need"), task.setdefault("s", {})
+    t = fix_mishear(norm(text))
+    low = text.lower()
+    has_info = bool(amount_in(text) or dates_in(text) or norm_number(text) or vpa_in(text))
+    # 1) cancel: clear everything so a later "haan" can't trigger it
+    if re.search(CANCEL, t + " " + low) or (re.search(NO, t + " " + low) and not has_info and need not in ("go", "unsure", "air", "budget", "cls") and len(t.split()) <= 3):
+        return reply("chat", which(hi, "ठीक है, रहने दिया। कुछ नहीं किया गया।", "Okay, cancelled. Nothing was done."), task=None, ctx=ctx,
+                     data={"card": "stopped"})
+    # 2) "badal do": which detail?
+    if re.search(CHANGE, t + " " + low) and not has_info and need != "_which":
+        opts = SLOT_NAMES.get(k, [])
+        task["need"] = "_which"
+        labels = [o[1] if hi else o[2] for o in opts if k != "travel" or o[0] in s]
+        return reply("task", (Q["change"][0] if hi else Q["change"][1]).format(opts=", ".join(labels)), task=task, ctx=ctx,
+                     listen=True, options=labels[:5])
+    if need == "_which":
+        for slot, lh, le in SLOT_NAMES.get(k, []):
+            if lh in text or le in t or slot in t:
+                s.pop(slot, None)
+                if slot == "payee":
+                    s.pop("vpa", None), s.pop("picked", None)
+                return step(task, ctx, hi, token) if k != "travel" else ask_q(task, slot, hi, ctx)
+        task["need"] = None
+    # 3) fill details from the reply (any detail can be corrected at any time)
+    if k == "pay":
+        before = dict(s)
+        if need == "vpa":
+            v = vpa_in(text)
+            if v:
+                s["vpa"], s["vpa_new"] = v, True
+        pay_fill(task, text, ctx)
+        if need == "ready" and s == before and re.search(YES, t + " " + low):
+            return reply("pay", which(hi, f"नीचे वाला बटन दबाइए, पैसे वहीं से जाएंगे। PIN खुद डालिए।", "Tap the button below; the payment happens there. Enter your PIN yourself."),
+                         task=task, ctx=ctx)
+        if s == before and new_request(text, ctx):
+            return None
+        if s.get("payee") != before.get("payee"):
+            s.pop("vpa", None) if not vpa_in(text) else None
+            s.pop("picked", None) if need != "pick" else None
+        return pay_step(task, ctx, hi)
+    if k == "save":
+        if need == "number" or (need == "name" and re.search(r"\d{6}", text.translate(DEV_DIGITS))):
+            n = number_in(text, ctx)
+            if n:
+                s["number"] = n
+                if need == "name":
+                    return save_step(task, ctx, hi)
+            elif need == "number":
+                return reply("task", which(hi, "नंबर समझ नहीं आया। दस अंक धीरे-धीरे बोलिए।", "I didn't catch the number. Please say the 10 digits slowly."),
+                             task=task, ctx=ctx, listen=True)
+        elif need == "name":
+            if new_request(text, ctx):
+                return None
+            nm = re.sub(r"\b(naam|name|se|save|karo|kar do|is|as|ka|ke|ki|hai|rakho|rakh do|mera|meri|mere)\b|नाम|से|सेव|करो|रखो", " ", low)
+            nm = re.sub(r"\s+", " ", nm).strip(" .,")
+            if not nm:
+                return save_step(task, ctx, hi)
+            s["name"] = nm
+        return save_step(task, ctx, hi)
+    if k == "chain":
+        if need == "number":
+            n = number_in(text, ctx)
+            if n:
+                s["number"] = n
+            return chain_step(task, ctx, hi)
+        if need == "name":
+            s["name"] = re.sub(r"\s+", " ", re.sub(r"\b(naam|name|se|save|karo|is|as)\b|नाम|से|सेव|करो", " ", low)).strip(" .,")
+            return chain_step(task, ctx, hi)
+        if need in ("go", "unsure"):
+            if re.search(r"\b(pata nahi|maloom nahi|not sure|dont know|don't know|unsure|samajh nahi)\b|पता नहीं|मालूम नहीं|समझ नहीं", t + " " + low):
+                task["need"] = "unsure"
+                qh, qe = Q["check.unsure"]
+                return reply("task", which(hi, qh, qe), task=task, ctx=ctx, listen=True, options=OPTS["check.unsure"][0 if hi else 1])
+            if re.search(NO, t + " " + low):
+                return reply("chat", which(hi, "ठीक है, मैंने आगे कुछ नहीं किया। उस नंबर से सावधान रहिए।", "Okay, I stopped there. Be careful with that number."),
+                             task=None, ctx=ctx, data={"card": "stopped"})
+            if re.search(YES, t + " " + low):
+                s["checked"] = "ok" if need == "go" else "unsure_ok"
+                task["need"] = None
+                return chain_step(task, ctx, hi)
+            return reply("task", which(hi, "हाँ या नहीं बोलिए। नंबर ठीक लगा?", "Please say yes or no. Did the number look okay?"),
+                         task=task, ctx=ctx, listen=True, options=OPTS["check.go"][0 if hi else 1])
+        return chain_step(task, ctx, hi)
+    if k == "shop":
+        app_ = next((a for a in SHOP_APPS if re.search(r"\b" + a + r"\b", t)), None)
+        if app_:
+            s["app"] = app_
+        b = parse_budget(t)
+        if b:
+            s["budget"] = b
+        if not app_ and new_request(text, ctx):
+            return None
+        if need == "query" and not app_:
+            s["query"] = strip_words(t, ["search", "find", "show", "dikhao", "dhundo", "for", "me"]) or t
+        if not app_ and need == "app":
+            if rule_parse(text) is not None:
+                return None
+            return ask_q(task, "app", hi, ctx)
+        return shop_step(task, ctx, hi)
+    if k == "travel":
+        before = json.dumps(s, sort_keys=True)
+        travel_fill(task, text, ctx)
+        if json.dumps(s, sort_keys=True) == before:
+            if need == "budget" and re.search(NO + "|" + r"\b(koi bhi|any)\b", t + " " + low):
+                s["budget"] = 0
+            elif new_request(text, ctx) and not re.search(YES, t):
+                return None
+            else:
+                return reply("task", which(hi, "माफ़ कीजिए, समझ नहीं आया। ", "Sorry, I didn't get that. ") + ask_q(task, need or "to", hi, ctx)["speak"],
+                             task=task, ctx=ctx, listen=True, options=ask_q(task, need or "to", hi, ctx)["data"]["options"])
+        return travel_step(task, ctx, hi)
+    if k == "repo":
+        if need == "_auth":
+            return repo_step(task, ctx, hi, token)
+        if need == "vis" or re.search(r"\b(public|private|praivet|pablik)\b|पब्लिक|प्राइवेट", t + " " + low):
+            if re.search(r"\b(private|praivet|privet|niji)\b|प्राइवेट|निजी", t + " " + low):
+                s["vis"] = "private"
+            elif re.search(r"\b(public|pablik|sabke liye)\b|पब्लिक|सबके", t + " " + low):
+                s["vis"] = "public"
+        if need == "name" and not s.get("name"):
+            nm = re.sub(r"\b(naam|name|named|called|repo|repository|rakho|rakh do|ka|hai|is|it|call)\b|नाम|रखो", " ", text, flags=re.I)
+            nm = re.sub(r"[^A-Za-z0-9._\- ]", " ", nm).strip()
+            nm = re.sub(r"\s+", "-", nm).strip("-")
+            if nm:
+                s["name"] = nm
+        return repo_step(task, ctx, hi, token)
+    if k == "scam":
+        if re.search(r"chipka|paste|चिपका", t + " " + low):
+            return reply("task", which(hi, "ऊपर वाले बॉक्स में मैसेज चिपकाइए और 'जांचें' दबाइए।", "Paste the message in the box and tap Check."),
+                         task=None, ctx=ctx, data={"open_sheet": True})
+        if re.search(r"padh|sunau|read|पढ़|सुना", t + " " + low) and len(t.split()) <= 4:
+            return reply("task", which(hi, "ठीक है, मैसेज पढ़िए। मैं सुन रही हूं।", "Okay, read the message. I'm listening."),
+                         task=task, ctx=ctx, listen=True)
+        res = scam_check(text, hi)
+        res["task"], res["ctx"] = None, ctx
+        return res
+    return None
+
+
+# ---------- spotting new multi-step tasks in a fresh sentence ----------
+def detect_task(text, ctx):
+    t = fix_mishear(norm(text))
+    low = text.lower().translate(DEV_DIGITS)
+    ctx = ctx or {}
+    # GitHub follow-ups: "make a repo named Nexora" (after "open GitHub")
+    if re.search(r"\b(repo|repository|repositry)\b|रिपॉजिटरी|रिपो", t + " " + low) and \
+            re.search(r"\b(make|create|new|bana|banao|banado|bana do)\b|बनाओ|बना दो|बनाइए", t + " " + low):
+        m = re.search(r"([A-Za-z0-9._\-]+)\s+(?:naam|name)\s+(?:ka|ki|ke|se)\b", text, re.I) or re.search(r"\b(?:named|called|name)\s+([A-Za-z0-9._\-]+)", text, re.I) or \
+            re.search(r"\brepo(?:sitory)?\s+([A-Za-z0-9._\-]{2,})\b", text, re.I)
+        name = m.group(1) if m and m.group(1).lower() not in ("a", "the", "new", "ek", "banao", "named", "called", "bana", "banado", "ka", "ki", "ke", "se") else None
+        vis = "private" if re.search(r"private|प्राइवेट", low) else ("public" if re.search(r"public|पब्लिक", low) else None)
+        return {"k": "repo", "s": {k: v for k, v in {"name": name, "vis": vis}.items() if v}}
+    num = norm_number(text) or (ctx.get("num") if re.search(SAME_NUM, low) else None)
+    wants_check = re.search(r"\b(check|jaanch|janch|verify|kaun hai|kiska|truecaller|spam|fraud number)\b|जांच|जाँच|किसका|कौन है", t + " " + low)
+    wants_save = re.search(r"\b(save|sev|add)\b|सेव", t + " " + low)
+    wants_wa = re.search(r"\b(whatsapp|message|msg)\b|व्हाट्सएप", t + " " + low)
+    is_number_talk = num or re.search(r"\b(number|nambar|no)\b|नंबर", t + " " + low)
+    # "Ye number check karo. Agar theek lage toh Ravi naam se save karo aur WhatsApp par 'Hello' bhejo."
+    if is_number_talk and wants_check and not re.search(r"\b(message|sms|msg|link)\b", t) or (is_number_talk and wants_check and wants_save):
+        steps = ["check"]
+        s = {"number": num} if num else {}
+        if wants_save:
+            steps.append("save")
+            m = re.search(r"([a-zऀ-ॿ]+)\s+(?:naam|name|नाम)\s+(?:se|से)", low) or re.search(r"\b(?:as|naam)\s+([a-zऀ-ॿ]+)", low)
+            if m and m.group(1) not in NAME_STOP:
+                s["name"] = m.group(1)
+        if wants_wa:
+            steps.append("wa")
+            m = re.search(r"['\"‘’“”]([^'\"‘’“”]+)['\"‘’“”]", text) or re.search(r"\b(?:saying|likho|bolo)\s+(.+)$", low)
+            if m:
+                s["text"] = m.group(1).strip()
+        return {"k": "chain", "s": s, "steps": steps}
+    # a bare number, or "ye number save karo" -> ask the name (read the digits back)
+    digits_only = re.sub(r"[\s\-+]", "", low)
+    if (num and re.fullmatch(r"\d{10,13}", digits_only)) or (wants_save and is_number_talk and not wants_wa and not re.search(UPI_RE, low)):
+        if not re.search(r"\b(upi)\b", t):
+            m = re.search(r"([a-z\u0900-\u097F]+)\s+(?:naam|name|नाम)\s+(?:se|से)", low) or \
+                re.search(r"\bas\s+([a-z\u0900-\u097F]+)", low) or \
+                re.search(r"([a-z\u0900-\u097F]+)\s+(?:ka|ki|ke|का|की)?\s*(?:number|nambar|नंबर)", low)
+            bad = ("ye", "is", "yeh", "wahi", "wohi", "vahi", "same", "that", "this", "my", "mera", "usi", "isi", "yahi", "वही", "ये", "यह", "इस")
+            name = m.group(1) if m and m.group(1) not in NAME_STOP and m.group(1) not in bad else None
+            return {"k": "save", "s": {k: v for k, v in {"number": num, "name": name}.items() if v}}
+    # "Mera WhatsApp message check karo" (no message given yet) -> ask for it
+    if re.search(r"\b(check|jaanch|janch|dekho|dekh lo|verify)\b|जांच|जाँच|देखो", t + " " + low) and \
+            re.search(r"\b(message|messages|sms|msg|mail|email|whatsapp)\b|मैसेज|मेसेज", t + " " + low) and len(t.split()) <= 8:
+        sc = scam_check(text, False)
+        if sc["data"]["level"] == "safe" or not sc["data"]["reasons"]:
+            return {"k": "scam", "s": {}}
+    # "Ravi ke UPI ravi@okaxis save karo"
+    v = vpa_in(text)
+    if v and wants_save:
+        m = re.search(r"^([a-zऀ-ॿ ]+?)\s+(?:ka|ki|ke|का|की)\s+upi", low)
+        return {"k": "_save_upi", "s": {"name": (m.group(1).strip() if m else None), "vpa": v}}
+    # payments
+    if re.search(PAY_VERB, t + " " + low) and not re.search(NOT_PAY, t) and \
+            not (re.search(QUESTION, t + " " + low) and not amount_in(text)) and \
+            (amount_in(text) or re.search(r"rupa|rupee|rs\b|₹|रुप|paise|पैसे|paytm|phonepe|phone pe|gpay|google pay|upi|पेटीएम", low + " " + t)):
+        task = {"k": "pay", "s": {}}
+        pay_fill(task, text, ctx)
+        return task
+    # travel
+    combo = re.search(r"\b(flight|flights|hawai)\b", t) and re.search(r"\b(hotel|hotels|stay|room)\b", t)
+    if combo or re.search(r"\b(flight|flights|plane|hawai jahaz|hawai)\b|फ्लाइट", t + " " + low) and re.search(r"\b(book|booking|ticket|plan|manage|chahiye|dekho|search|find|karo|jana)\b|बुक", t + " " + low) \
+            or re.search(r"\b(train|rail|irctc)\b|ट्रेन", t + " " + low) and re.search(r"\b(book|booking|ticket|tickets|chahiye|karo)\b|टिकट|बुक", t + " " + low) \
+            or re.search(r"\bbus\b|बस", t + " " + low) and re.search(r"\b(ticket|tickets|book|booking)\b|टिकट", t + " " + low):
+        kind = "combo" if combo else ("flight" if re.search(r"flight|plane|hawai|फ्लाइट", t + " " + low) else
+                                      ("train" if re.search(r"train|rail|irctc|ट्रेन", t + " " + low) else "bus"))
+        task = {"k": "travel", "s": {"kind": kind}}
+        travel_fill(task, text, ctx)
+        return task
+    if re.search(r"\b(hotel|hotels|room|stay|lodge|resort|homestay|oyo)\b|होटल", t + " " + low) and \
+            not re.search(r"\b(near me|nearby|paas)\b", t):
+        task = {"k": "travel", "s": {"kind": "hotel"}}
+        travel_fill(task, text, ctx)
+        if not task["s"].get("city"):
+            pc = place_clean(re.sub(r"\b(hotel|hotels|room|stay|lodge|resort|homestay|oyo|in|at|best|good|cheap|find|show|me|batao|dikhao|chahiye)\b", " ", t))
+            if pc:
+                task["s"]["city"] = pc
+        return task
+    # shopping without an app: remember the query, ask which app
+    named_shop = next((a for a in ["flipkart", "amazon", "myntra", "meesho", "ajio"] if re.search(r"\b" + a + r"\b", t)), None)
+    if named_shop and re.search(r"^(search|find|show|dhundo|dikhao|khojo)\b|\b(search|find|dhundo|dikhao|khojo)$", t):
+        item = strip_words(drop_budget(t), ["search", "find", "show", "dhundo", "dikhao", "khojo", "me", "for", "on", "in", "par", "pe",
+                                            "flipkart", "amazon", "myntra", "meesho", "ajio", "app", "karo"])
+        if item:
+            b = parse_budget(t)
+            return {"k": "shop", "s": {"query": item, "app": named_shop, **({"budget": b} if b else {})}}
+    shopish = re.search(r"^(search|find|show|dhundo|dikhao|khojo)\b|\b(search|find|dhundo|dikhao|khojo)$|\b(buy|kharidna|kharid|mangana|mangao|order)\b|खरीद|मंगा", t) or re.search(r"खरीद|मंगा|ढूंढ|ढूँढ|दिखाओ", low)
+    if shopish and not re.search(r"\b(flipkart|amazon|meesho|myntra|ajio|blinkit|google|youtube|spotify|maps|swiggy|zomato|zepto|instamart|bigbasket|1mg|pharmeasy|netflix|prime|hotstar)\b", t) \
+            and not re.search(QUESTION, t + " " + low) and not re.search(r"\b(food|khana|pizza|biryani|medicine|dawai|dawa|grocery|ration|cab|taxi|ticket)\b", t):
+        budget = parse_budget(t)
+        item = strip_words(drop_budget(t), ["search", "find", "show", "dhundo", "dikhao", "khojo", "me", "for", "buy", "kharidna", "kharid",
+                                            "mangana", "mangao", "order", "karo", "hai", "chahiye", "i", "want", "to", "a", "an", "some", "online"])
+        if item and len(item.split()) <= 8:
+            return {"k": "shop", "s": {"query": item, **({"budget": budget} if budget else {})}}
+    return None
+
+
 class Command(BaseModel):
     text: str
     pending: str | None = None   # follow-up: the earlier request with {} where this answer goes
     lang: str | None = None
     contacts: dict[str, str] | None = None   # numbers saved on the user's phone
+    upis: dict[str, str] | None = None       # UPI IDs the user told Vaani (never guessed)
+    task: dict | None = None                  # the task in progress (kept on the phone)
+    ctx: dict | None = None                   # recent context: last number, last service, last person
+    gh: str | None = None                     # the user's own GitHub token (after they authorise)
 
 
 @app.get("/ai-test")
@@ -1470,7 +2591,7 @@ def command(cmd: Command):
                 "heard": text, "error": str(e)}
 
 
-def handle(cmd: Command):
+def handle_core(cmd: Command):
     REQ_CONTACTS.set({k.lower().strip(): norm_number(v) for k, v in (cmd.contacts or {}).items() if k})
     text = (cmd.text or "").strip()
     if not text:
@@ -1537,6 +2658,70 @@ def handle(cmd: Command):
     res["heard"] = text
     print(f"[{res['source']}] {text!r} -> {res['intent']} | {res['speak']} | {res['url']}")
     return res
+
+
+def handle(cmd: Command):
+    import copy
+    REQ_CONTACTS.set({k.lower().strip(): norm_number(v) for k, v in (cmd.contacts or {}).items() if k})
+    REQ_UPIS.set({k.lower().strip(): v.strip().lower() for k, v in (cmd.upis or {}).items() if k and v and "@" in v})
+    text = (cmd.text or "").strip()
+    if not text:
+        return out("error", "I didn't hear anything. Try again.")
+    hi = (cmd.lang == "hi") if cmd.lang in ("hi", "en") else bool(re.search(r"[\u0900-\u097F]", text))
+    ctx = dict(cmd.ctx or {})
+    res, source = None, "task"
+    if cmd.task and isinstance(cmd.task, dict) and cmd.task.get("k") and not cmd.pending:
+        res = continue_task(copy.deepcopy(cmd.task), text, ctx, hi, cmd.gh)
+    if res is None and not (cmd.pending or "").startswith("__"):
+        task = detect_task(text, ctx)   # a clear new task wins over an old "what should I do?" question
+        if not task and cmd.pending and "{}" in cmd.pending:   # "Ticket for what?" -> "Train" -> plan the train trip
+            task = detect_task(re.sub(r"\s+", " ", cmd.pending.replace("{}", text)).strip(), ctx)
+        if task and task["k"] == "_save_upi":
+            nm, v = task["s"].get("name"), task["s"]["vpa"]
+            if nm:
+                res = reply("save", which(hi, f"{nm} की UPI ID {v} Vaani में सेव कर ली। आगे पैसे भेजते समय यही इस्तेमाल होगी।",
+                                          f"Saved {v} as {nm.title()}'s UPI ID in Vaani."), ctx=ctx, data={"save_upi": {"name": nm, "vpa": v}})
+        elif task:
+            res = step(task, ctx, hi, cmd.gh)
+    if res is None:
+        res, source = handle_core(cmd), None
+    elif cmd.pending and not cmd.pending.startswith("__"):
+        pass
+    res.setdefault("task", None)
+    res["ctx"] = res.get("ctx") if res.get("ctx") is not None else ctx
+    url = res.get("url") or ""
+    m = re.match(r"https://(?:www\.)?([a-z0-9-]+)\.", url)
+    if m and res.get("action") == "open_url":
+        res["ctx"] = dict(res["ctx"], svc=m.group(1))
+    if re.search(r"\b(in (the )?browser|browser (me|mein|par|pe)|chrome (me|mein))\b|ब्राउज़र|ब्राउजर", text.lower() + " " + norm(text)):
+        res["app_url"] = None   # "open GitHub in browser": stay in the browser, don't jump to the app
+    res.setdefault("heard", text)
+    if source:
+        res["source"] = source
+        print(f"[task] {text!r} -> {res['intent']} | {res['speak'][:80]} | task={(res.get('task') or {}).get('k')}:{(res.get('task') or {}).get('need')}")
+    return res
+
+
+class GhPoll(BaseModel):
+    device_code: str
+
+
+@app.post("/gh/poll")
+def gh_poll(p: GhPoll):
+    """The phone polls this while the user approves Vaani on github.com/login/device."""
+    import httpx
+    if not gh_client():
+        return {"ok": False, "error": "not_configured"}
+    try:
+        r = httpx.post("https://github.com/login/oauth/access_token",
+                       data={"client_id": gh_client(), "device_code": p.device_code,
+                             "grant_type": "urn:ietf:params:oauth:grant-type:device_code"},
+                       headers={"Accept": "application/json"}, timeout=6).json()
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:100]}
+    if r.get("access_token"):
+        return {"ok": True, "token": r["access_token"]}
+    return {"ok": False, "error": r.get("error", "pending")}
 
 
 class ScamReq(BaseModel):
@@ -1803,7 +2988,9 @@ body.hasfeed .stage{gap:6px;flex:0 0 auto;margin:18px 0 10px}body.hasfeed #feed{
 .upi .amt{font-size:58px;font-weight:600;letter-spacing:-1px;line-height:1.05;color:var(--c)}
 .upi .to{font-size:22px;margin:4px 0}.upi .note{font-size:16px;color:#4B5563}
 .upi .btns .yes{background:#16A34A;font-size:21px;padding:14px 24px}.upi .btns .no{background:#fff;color:#B91C1C;border:2px solid #FCA5A5;font-size:21px;padding:14px 24px}
-.card.ok{background:#F0FDF4;border-color:#86EFAC}.card.stop{background:#F5F5F4}
+.card.ok{background:#F0FDF4;border-color:#86EFAC}
+.card.unknown{background:#F5F5F4;border:2px solid #A8A29E}.unknown .badge{background:#78716C}.unknown h3{color:#44403C}
+.card .next{margin-top:10px;font-weight:600;font-size:18px}.card .note{margin-top:4px}.card.stop{background:#F5F5F4}
 .row{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid #F1EBE1;color:inherit;text-decoration:none;font-size:17px}
 .row b{white-space:nowrap;font-size:19px}.row:last-of-type{border-bottom:0}
 .tapsay{font-size:13px;color:var(--muted);margin-top:8px}
@@ -1855,7 +3042,10 @@ const T={hi:{lang:"hi-IN",sw:"<b>हि</b> · EN",g:["सुप्रभात"
   ask:"✨ AI",back:"✕ AI",askq:"Ask me anything",askg:"I'll explain",askh:"e.g. Is this message a scam?"}};
 let MODE="do",HIST=[],PENDING=null;
 const LS={get:(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:JSON.parse(v)}catch(e){return d}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
-let L=LS.get("vaani_lang","hi"),busy=false,rec=null,BOOK=LS.get("vaani_contacts",{});
+let L=LS.get("vaani_lang","hi"),busy=false,rec=null,BOOK=LS.get("vaani_contacts",{}),UPIS=LS.get("vaani_upi",{}),GH=LS.get("vaani_gh",null);
+// the task in progress + recent context live on the phone (so a payment or trip plan survives opening another app)
+let _ts=LS.get("vaani_task",null),TASK=(_ts&&Date.now()-_ts.at<30*60e3)?_ts.task:null,CTX=LS.get("vaani_ctx",{});
+function keepTask(t){TASK=t||null;LS.set("vaani_task",TASK?{task:TASK,at:Date.now()}:null)}
 const $=id=>document.getElementById(id),B=document.body;
 function show(said,line,opts){opts=opts||{};$("said").textContent=said||"";const l=$("line");l.textContent=line;l.className=line.length>40?"small fade":"fade";
  const p=$("price");if(opts.price){p.innerHTML="";p.append(opts.price);const s=document.createElement("small");s.textContent=opts.cur;p.append(s);p.style.display="block";p.className="fade"}else p.style.display="none";
@@ -1874,25 +3064,28 @@ function say(t,done){let f=false;const fin=()=>{if(!f){f=true;done&&done()}};
 async function send(text){if(GUARD_NEXT&&MODE!=="ask"){GUARD_NEXT=false;return scanText(text)}if(busy)return;busy=true;B.classList.add("thinking");show(text,T[L].think);$("hint").textContent="";
  try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),MODE==="ask"?20000:12000);
   const pend=PENDING;PENDING=null;hideOpts();
-  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text,pending:pend,lang:L,contacts:BOOK};
+  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text,pending:pend,lang:L,contacts:BOOK,upis:UPIS,task:TASK,ctx:CTX,gh:GH};
   const r=await fetch(ep,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:ctl.signal});clearTimeout(to);
   if(!r.ok)throw new Error("Server "+r.status);
   const d=await r.json();B.classList.remove("thinking");const isAndroid=/Android/i.test(navigator.userAgent);const target=(isAndroid&&d.app_url)?d.app_url:d.url;const go=d.action==="open_url"&&target;
   const price=d.intent==="stock"&&d.data&&d.data.price?Number(d.data.price).toLocaleString("en-IN",{maximumFractionDigits:2}):null;
   if(d.data&&d.data.copy){try{navigator.clipboard.writeText(d.data.copy)}catch(e){}}
   if(d.data&&d.data.save_contact){const c=d.data.save_contact;BOOK[c.name]=c.number;LS.set("vaani_contacts",BOOK)}
+  if(MODE!=="ask"){keepTask(d.task);if(d.ctx){CTX=d.ctx;LS.set("vaani_ctx",CTX)}}
+  if(d.data&&d.data.save_upi){UPIS[d.data.save_upi.name]=d.data.save_upi.vpa;LS.set("vaani_upi",UPIS)}
+  if(d.data&&d.data.gh_logout){GH=null;LS.set("vaani_gh",null)}
+  if(d.data&&d.data.open_sheet)setTimeout(openSheet,600);
   if(d.action==="listen"){const q=d.data||{};PENDING=q.pending||null;show(text,"");
    const l=$("line");l.textContent=d.speak;l.className="question fade";if(q.card){addCard(d);l.textContent=""}showOpts(q.card==="upi"?[]:(q.options||[]));
    $("hint").textContent=L==="hi"?"बोलिए, या कोई बटन दबाइए":"Speak, or tap an answer";
-   busy=false;say(d.speak,()=>{if(PENDING&&!rec)setTimeout(()=>{try{startListen(false)}catch(e){}},250)});return}
+   busy=false;say(d.speak,()=>{if((PENDING||TASK)&&!rec&&!q.card)setTimeout(()=>{try{startListen(false)}catch(e){}},250)});return}
   if(d.data&&d.data.card)addCard(d);
   else if(MODE==="ask"&&d.speak)addCard({speak:d.speak,data:{card:"answer",question:text,answer:d.speak}});
   if(d.action==="pick_file"){show(text,"",{pick:true});status("speak");say(d.speak,()=>{$("line").textContent=""});$("hint").textContent=T[L].idle;busy=false;return}
   show(text,"",{price:price,cur:d.data&&d.data.currency==="INR"?"₹":(d.data&&d.data.currency)||""});status("speak");
   if(MODE==="ask"){HIST.push({role:"user",content:text},{role:"assistant",content:d.speak});HIST=HIST.slice(-6);$("hint").textContent=T[L].askq}
   else $("hint").textContent=T[L].idle;
-  say(d.speak,()=>{if(go){status("open");setTimeout(()=>{location.href=target},300);
-     setTimeout(()=>{if(document.visibilityState==="visible"){const g=$("go");g.href=target;g.textContent=T[L].open+" →";g.style.display="inline-block"}},2500)}
+  say(d.speak,()=>{if(go){status("open");setTimeout(()=>tryOpen(d.app_url,d.url,{}),300)}
    else status("done")});
  }catch(e){B.classList.remove("thinking");show(text,"");status("speak");say(T[L].net,()=>status("done"));
   $("hint").textContent=(e.name==="AbortError"?"Timeout: server took too long":String(e.message||e)).slice(0,80)}
@@ -1905,10 +3098,12 @@ function link(cls,txt,url,appUrl){const a=el("a",cls,txt);a.href=(IS_ANDROID&&ap
 function stopVoice(){if(rec){try{rec.abort()}catch(e){}rec=null;B.classList.remove("listening")}speechSynthesis.cancel()}
 function addCard(d){const x=d.data||{},hi=L==="hi",c=el("div","card");
  if(x.card==="scam"){c.classList.add(x.level);
-  c.append(el("div","badge",{danger:hi?"⚠ धोखा · FRAUD":"⚠ FRAUD",caution:hi?"⚠ सावधान":"⚠ SUSPICIOUS",safe:hi?"✓ सुरक्षित":"✓ LOOKS SAFE"}[x.level]),el("h3","",x.title));
+  c.append(el("div","badge",x.verdict||x.level),el("h3","",x.title));
   if(x.message)c.append(el("div","msg","“"+x.message+"”"));
-  const u=el("ul");(x.reasons||[]).forEach(r=>u.append(el("li","","• "+r)));(x.advice||[]).forEach(r=>u.append(el("li","","✓ "+r)));c.append(u);
-  const b=el("div","btns");if(x.level!=="safe")b.append(link("wa","💬 "+x.alert_label,x.alert_url,x.alert_app_url));
+  const u=el("ul");(x.reasons||[]).forEach(r=>u.append(el("li","","• "+r)));c.append(u);
+  if((x.evidence||[]).length)c.append(el("div","note",(hi?"किन शब्दों से पता चला: ":"Based on: ")+x.evidence.map(e=>"“"+e+"”").join(", ")));
+  (x.advice||[]).forEach(r=>c.append(el("div","next","👉 "+r)));
+  const b=el("div","btns");if(x.level==="danger")b.append(link("wa","💬 "+x.alert_label,x.alert_url,x.alert_app_url));
   if(x.level==="danger")b.append(link("red",hi?"📞 1930 साइबर हेल्पलाइन":"📞 1930 Cyber helpline","tel:1930"));c.append(b)}
  else if(x.card==="upi"){c.classList.add("upi");
   c.append(el("div","q",hi?"रुकिए, एक बार देख लीजिए":"Wait, check once"),el("div","amt","₹"+x.amount),
@@ -1924,11 +3119,65 @@ function addCard(d){const x=d.data||{},hi=L==="hi",c=el("div","card");
   if((x.items||[]).length)x.items.forEach(it=>{const r=link("row","",it.url);r.append(el("span","",it.title),el("b","",it.price));c.append(r)});
   else c.append(el("div","note",hi?"अभी दाम नहीं आ पाए, नीचे से देखिए।":"Couldn't load prices now, open below."));
   const b=el("div","btns");b.append(link("",x.label,x.open_url,x.open_app_url),link("ghost",x.compare_label,x.compare_url));c.append(b)}
+ else if(x.card==="pay"){c.classList.add("upi");
+  c.append(el("div","q",hi?"भुगतान · UPI":"Payment · UPI"),el("div","amt","₹"+x.amount),el("div","to","→ "+x.payee),
+   el("div","note",x.prefilled?(hi?`${x.app} में नाम और रकम भरी हुई खुलेगी${x.vpa?" ("+x.vpa+")":""}`:`${x.app} opens with the name and amount filled in${x.vpa?" ("+x.vpa+")":""}`)
+     :(hi?`${x.app} में ${x.payee} को चुनकर ₹${x.amount} डालिए`:`In ${x.app}, pick ${x.payee} and enter ₹${x.amount}`)),
+   el("div","note",hi?"🔒 PIN सिर्फ पेमेंट ऐप में डालें। Vaani PIN कभी नहीं पूछेगी, और पैसे खुद नहीं भेजती।":"🔒 Enter your PIN only in the payment app. Vaani never asks for it and never sends money itself."));
+  const b=el("div","btns"),go=el("button","yes",x.button);go.onclick=()=>{stopVoice();tryOpen(x.open_app_url,x.open_url,{name:x.app,alts:x.alts,store:x.store_url})};b.append(go);c.append(b)}
+ else if(x.card==="launch_fail"){c.classList.add("caution");c.append(el("h3","",(hi?"⚠ ":"⚠ ")+x.name+(hi?" नहीं खुला":" didn't open")),
+   el("div","note",hi?"इसका मतलब ये नहीं कि ऐप फ़ोन में नहीं है। फिर से दबाकर देखिए।":"That doesn't mean the app is missing. Try tapping again."));
+  const b=el("div","btns"),r1=el("button","",hi?"↻ फिर से खोलें":"↻ Try again");r1.onclick=()=>tryOpen(x.appUrl,x.url,{name:x.name,alts:x.alts,store:x.store});b.append(r1);
+  (x.alts||[]).forEach(a=>{const bb=el("button","ghost",a.label);bb.onclick=()=>tryOpen(a.app_url,a.url||a.app_url,{name:a.label});b.append(bb)});
+  if(x.url&&/^https:/.test(x.url)&&!/play\.google\.com/.test(x.url)){const w=el("a","ghost",hi?"🌐 वेबसाइट पर खोलें":"🌐 Open the website");w.href=x.url;b.append(w)}
+  if(x.store){const p=el("a","ghost",hi?"Play Store में देखें":"See in Play Store");p.href=x.store;p.target="_blank";b.append(p)}c.append(b)}
+ else if(x.card==="contact"){c.classList.add("ok");c.append(el("h3","","👤 "+x.name),el("div","amt",x.number),
+   el("div","note",hi?"✓ Vaani में सेव (सिर्फ इस फ़ोन के Vaani में)":"✓ Saved in Vaani (on this phone's Vaani only)"));
+  const st=el("div","note",hi?"📇 फ़ोन की कॉन्टैक्ट लिस्ट में अभी नहीं है":"📇 Not in your phone contacts yet");c.append(st);
+  const b=el("div","btns"),add=el("button","",hi?"📇 फ़ोन में जोड़ें":"📇 Add to phone");
+  add.onclick=()=>{vcfDownload(x.vcf_name,x.vcf);st.textContent=hi?"📇 फ़ाइल तैयार है — उसे खोलकर 'Save' दबाइए, तब फ़ोन में जुड़ेगा":"📇 Ready to import: open the file and tap Save to add it to your phone"};b.append(add);
+  if(x.wa){const w=el("button","wa","💬 "+x.wa.wa_label);w.onclick=()=>tryOpen(x.wa.wa_app_url,x.wa.wa_url,{name:"WhatsApp"});b.append(w);
+   if(x.wa.text)c.append(el("div","note",hi?`💬 '${x.wa.text}' तैयार है — भेजने के लिए WhatsApp में Send दबाएँ (अभी भेजा नहीं गया)`:`💬 '${x.wa.text}' is ready. Tap Send in WhatsApp (not sent yet)`))}
+  c.append(b)}
+ else if(x.card==="wa"){c.append(el("h3","","💬 WhatsApp"));if(x.text)c.append(el("div","msg",x.text));
+  c.append(el("div","note",hi?"अभी भेजा नहीं गया — WhatsApp में Send दबाइए":"Not sent yet. Tap Send in WhatsApp"));
+  const b=el("div","btns"),w=el("button","wa",x.wa_label);w.onclick=()=>tryOpen(x.wa_app_url,x.wa_url,{name:"WhatsApp"});b.append(w);c.append(b)}
+ else if(x.card==="caller"){c.classList.add("unknown");c.append(el("div","badge",x.status),el("div","amt",x.number),el("div","note",x.note));
+  const b=el("div","btns");b.append(link("",("🔎 "+x.label),x.lookup_url));c.append(b)}
+ else if(x.card==="travel"){c.append(el("div","q",hi?"यात्रा की योजना":"Trip plan"),el("h3","",x.title));const u=el("ul");(x.lines||[]).forEach(l=>u.append(el("li","",l)));c.append(u);
+  c.append(el("div","msg",x.warn));const b=el("div","btns");(x.links||[]).forEach((k,i)=>b.append(link(i?"ghost":"",k.label,k.url)));c.append(b)}
+ else if(x.card==="gh_auth"){c.append(el("h3","",hi?"GitHub जोड़िए":"Connect GitHub"),el("div","note",hi?"नीचे बटन दबाइए, यह कोड डालिए और Authorize दबाइए:":"Tap below, enter this code and press Authorize:"),el("div","amt",x.code));
+  const b=el("div","btns"),o=link("",hi?"GitHub खोलें":"Open GitHub",x.verify_url),cp=el("button","ghost",hi?"कोड कॉपी करें":"Copy code");
+  cp.onclick=()=>{try{navigator.clipboard.writeText(x.code)}catch(e){}};b.append(o,cp);c.append(b);ghPoll(x.device_code,x.interval)}
+ else if(x.card==="stopped"){c.classList.add("stop");c.append(el("h3","",hi?"✕ रद्द":"✕ Cancelled"),el("div","note",hi?"कुछ नहीं किया गया।":"Nothing was done."))}
  else if(x.card==="song"){c.append(el("h3","","🎵 "+x.title),el("div","note",x.app))}
  else return;
  if(d.speak){c.append(el("div","tapsay",hi?"🔊 दोबारा सुनने के लिए दबाइए":"🔊 Tap to hear again"));
   c.onclick=e=>{if(e.target.closest("a,button"))return;say(d.speak)}}
  const f=$("feed");f.prepend(c);while(f.children.length>6)f.lastChild.remove();B.classList.add("hasfeed");f.scrollTop=0}
+
+
+// ---------- opening apps: needs a tap on some phones; if it fails, say so and offer choices ----------
+let LEFT=false;
+document.addEventListener("visibilitychange",()=>{if(document.visibilityState==="hidden")LEFT=true});
+window.addEventListener("pagehide",()=>{LEFT=true});window.addEventListener("blur",()=>{LEFT=true});
+const PKG_NAMES={"net.one97.paytm":"Paytm","com.phonepe.app":"PhonePe","com.google.android.apps.nbu.paisa.user":"Google Pay","in.org.npci.upiapp":"BHIM",
+ "com.whatsapp":"WhatsApp","com.flipkart.android":"Flipkart","in.amazon.mShop.android.shopping":"Amazon","com.myntra.android":"Myntra",
+ "com.meesho.supply":"Meesho","in.swiggy.android":"Swiggy","com.application.zomato":"Zomato","com.google.android.youtube":"YouTube",
+ "com.spotify.music":"Spotify","com.ubercab":"Uber","cris.org.in.prs.ima":"IRCTC","com.instagram.android":"Instagram"};
+function pkgOf(u){const m=/package=([^;]+)/.exec(u||"");return m?m[1]:null}
+function nameOf(appUrl,url,o){if(o&&o.name)return o.name;const p=pkgOf(appUrl);if(p&&PKG_NAMES[p])return PKG_NAMES[p];
+ try{return new URL(url).hostname.replace(/^www\.|^m\./,"").split(".")[0].replace(/^./,c=>c.toUpperCase())}catch(e){return L==="hi"?"ऐप":"The app"}}
+function tryOpen(appUrl,url,o){o=o||{};const target=(IS_ANDROID&&appUrl)?appUrl:url;if(!target)return;LEFT=false;
+ try{location.href=target}catch(e){}
+ setTimeout(()=>{if(LEFT||document.visibilityState!=="visible")return;const hi=L==="hi",nm=nameOf(appUrl,url,o);
+  addCard({speak:hi?`${nm} नहीं खुला।`:`${nm} didn't open.`,data:{card:"launch_fail",name:nm,appUrl,url,alts:o.alts||[],
+   store:o.store||(pkgOf(appUrl)?"https://play.google.com/store/apps/details?id="+pkgOf(appUrl):null)}});
+  say(hi?`${nm} नहीं खुला। नीचे से फिर कोशिश कीजिए।`:`${nm} didn't open. Try again from the options below.`)},2600)}
+function vcfDownload(name,vcf){try{const b=new Blob([vcf],{type:"text/vcard"}),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=name;document.body.append(a);a.click();a.remove()}catch(e){}}
+function ghPoll(dc,iv){let n=0;const tick=async()=>{if(++n>60)return;try{const r=await fetch("/gh/poll",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({device_code:dc})});
+  const j=await r.json();if(j.ok&&j.token){GH=j.token;LS.set("vaani_gh",GH);send(L==="hi"?"GitHub जुड़ गया":"GitHub connected");return}
+  if(j.error==="expired_token"||j.error==="access_denied"||j.error==="not_configured")return}catch(e){}setTimeout(tick,(iv||5)*1000+500)};setTimeout(tick,(iv||5)*1000)}
 
 // ---------- Guardian: "क्या यह सही है?" ----------
 let GUARD_NEXT=false;
@@ -1945,7 +3194,7 @@ const DEMO=[
  ["👮 डिजिटल अरेस्ट कॉल","👮 Digital arrest call","scan","This is CBI officer Rajesh. A parcel in your name with drugs was caught at Mumbai customs. You are under digital arrest. Do not tell your family. Transfer Rs 50,000 for verification now."],
  ["🎁 KBC लॉटरी","🎁 KBC lottery","scan","Congratulations! You have won Rs 25,00,000 in KBC Lucky Draw. To claim your prize pay Rs 4,999 processing fee and share the OTP sent to your mobile. WhatsApp 7012345678"],
  ["✅ असली बैंक SMS","✅ Real bank SMS","scan","Dear Customer, Rs 1,250 debited from A/c XX4321 on 01-12-26 for electricity bill payment via UPI. -SBI"],
- ["💸 UPI: रमेश मेडिकल ₹500","💸 UPI: Ramesh Medical ₹500","cmd",{hi:"रमेश मेडिकल को 500 रुपये भेजने हैं",en:"Send 500 rupees to Ramesh Medical"}],
+ ["💸 Paytm: रमेश मेडिकल ₹500","💸 Paytm: Ramesh Medical ₹500","cmd",{hi:"पेटीएम से रमेश मेडिकल को पाँच सौ रुपये भेजो, UPI rameshmedical@paytm",en:"Paytm se Ramesh Medical ko paanch sau rupaye bhejo, UPI rameshmedical@paytm"}],
  ["🗣️ “लिंक दबाऊं क्या?”","🗣️ “Should I click the link?”","cmd",{hi:"अरे वो बिजली कटने का मैसेज आया है, लिंक दबाऊं क्या?",en:"I got a message that my electricity will be cut, should I click the link?"}]];
 function openSheet(){const hi=L==="hi";
  $("s_t").textContent=hi?"🛡️ क्या यह सही है?":"🛡️ Is this real?";
