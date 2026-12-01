@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 import base64
+import contextvars
 from pydantic import BaseModel
 
 # ================= YOUR CONTACTS (edit this) =================
@@ -209,12 +210,16 @@ def android_link(url):
         return None
     rest = url[len("https://"):]
     host_path = rest.replace("www.", "", 1)
+    if host_path.startswith("open.spotify.com"):   # Spotify's app ignores web /search links -> use spotify: links
+        m = re.match(r"open\.spotify\.com/search/(.+)", host_path)
+        target = ("search:" + m.group(1)) if m else "home"
+        return f"intent:{target}#Intent;scheme=spotify;package=com.spotify.music;S.browser_fallback_url={q(url, safe='')};end"
     pkg = next((p for k, p in sorted(PACKAGES.items(), key=lambda kv: -len(kv[0])) if host_path.startswith(k)), None)
     if not pkg:
         return None
     return f"intent://{rest}#Intent;scheme=https;package={pkg};S.browser_fallback_url={q(url, safe='')};end"
 
-FILLER = r"\b(hey|hi|please|plz|can you|could you|i want to|i wanna|vaani|jarvis|agent|bhai|yaar|zara|na)\b"
+FILLER = r"\b(but|so|ok|okay|hey|hi|please|plz|can you|could you|i want to|i wanna|vaani|jarvis|agent|bhai|yaar|zara|na)\b"
 
 # Hindi (Devanagari) -> roman keywords, so elderly users can speak pure Hindi (frontend lang "hi-IN")
 HINDI = {
@@ -284,6 +289,7 @@ HINDI.update({
     "के लिए": "liye", "लिए": "liye", "शो": "show", "फाइंड": "find", "प्ले स्टोर": "play store", "कैमरा": "camera", "मूवी": "movie",
     "न्यूज़": "news", "होटल्स": "hotels", "फ्लाइट": "flight", "फ्लाइट्स": "flights", "टिकट": "ticket",
     "यूट्यूब": "youtube", "क्या": "kya", "कितना": "kitna", "चलाइए": "chalao", "बजाइए": "bajao", "खोलिए": "kholo",
+    "चैट": "chat", "चेट": "chat", "चैटिंग": "chat", "नंबर": "number", "सेव": "save",
     "दिखाइए": "dikhao", "बताइए": "batao", "भेजिए": "bhejo", "लगाइए": "lagao", "करिए": "karo", "कीजिए": "karo",
 })
 DEV_DIGITS = str.maketrans("०१२३४५६७८९", "0123456789")
@@ -310,11 +316,82 @@ def has(t, pattern):
     return re.search(pattern, t) is not None
 
 
+# Numbers the user saved by voice live on THEIR phone (localStorage) and come with each request,
+# so nothing personal ever sits in the public repo.
+REQ_CONTACTS = contextvars.ContextVar("REQ_CONTACTS", default={})
+
+
+def norm_number(s):
+    d = re.sub(r"\D", "", (s or "").translate(DEV_DIGITS))
+    if len(d) == 11 and d.startswith("0"):
+        d = d[1:]
+    if len(d) == 10:
+        d = "91" + d
+    return d if 11 <= len(d) <= 15 else ""
+
+
+def all_contacts():
+    c = {k: v for k, v in CONTACTS.items() if v}
+    c.update({k.lower(): v for k, v in (REQ_CONTACTS.get() or {}).items() if v})
+    return c
+
+
+DEV_SOUNDS = dict(zip("कखगघचछजझटठडढणतथदधनपफबभमयरलवशषसहक़ख़ग़ज़ड़ढ़फ़ञङ",
+    ["k","k","g","g","ch","ch","j","j","t","t","d","d","n","t","t","d","d","n","p","f","b","b","m","y","r","l","v",
+     "sh","sh","s","h","k","k","g","z","r","r","f","n","n"]))
+
+
+def sound(name):
+    """Rough sound-key so 'तनिश' (Hindi mic) matches 'tanish' (English mic): consonants only."""
+    n = "".join(DEV_SOUNDS.get(ch, ch) for ch in name.lower())
+    n = n.replace("w", "v").replace("ph", "f").replace("z", "j").replace("sh", "s").replace("ch", "c").replace("kh", "k")
+    return re.sub(r"[^a-z]|[aeiouh]", "", n)
+
+
 def find_contact(t):
-    for name in sorted(set(CONTACTS) | set(INSTAGRAM), key=len, reverse=True):
-        if has(t, r"\b" + re.escape(name) + r"\b"):
+    names = sorted(set(CONTACTS) | set(INSTAGRAM) | set(all_contacts()), key=len, reverse=True)
+    for name in names:
+        if re.search(r"(?<![a-z\u0900-\u097F])" + re.escape(name) + r"(?![a-z\u0900-\u097F])", t):
+            return name
+    words = re.findall(r"[a-z\u0900-\u097F\u0900-\u097F]+", t)
+    for name in names:                       # same name, other script / spelling
+        k = sound(name)
+        if len(k) >= 3 and any(w not in NAME_STOP and sound(w) == k for w in words):
             return name
     return None
+
+
+NAME_STOP = set("""open kholo khol the a an on in to of with my me send karo kar mera meri mere uski uska ek new please and
+saying message msg chat chats text whatsapp group app ko ki ka ke se par pe hai do de dena karna wala wali bhai
+call phone number naam save add this that his her their whose kya aap""".split())
+NAME = r"([a-z\u0900-\u097F]+)"
+
+
+def guess_name(t):
+    """Name of the person in 'open Tanish chat' / 'tanish ki chat kholo' / 'message Rahul' (even if never saved)."""
+    who = find_contact(t)
+    if who:
+        return who
+    for pat in [r"\b(?:chat|message|msg|text|whatsapp|call)\s+(?:with|to|of)?\s*" + NAME,
+                NAME + r"\s+(?:ki|ka|ke|ko|se|ka whatsapp|ki whatsapp|on whatsapp)?\s*(?:whatsapp\s+)?(?:chat|message|msg)"]:
+        for m in re.finditer(pat, t):
+            n = m.group(1)
+            if n not in NAME_STOP and len(n) > 1 and not n.isdigit():
+                return n
+    return None
+
+
+# Words Chrome often mishears
+MISHEAR = [(r"\b(what'?s ?app|what ?sap|whats ?up|what'?s up|watsapp|wats ?app|whatsap|vatsap|watsap)\b", "whatsapp"),
+           (r"\b(spot ?if ?i|spot ?if ?y|spoti ?fy|spotty ?fi|spotify)\b", "spotify"),
+           (r"\b(you ?tube|u ?tube)\b", "youtube"), (r"\binsta ?gram\b", "instagram"),
+           (r"\b(net ?flix)\b", "netflix"), (r"\b(zoom ?ato|jo ?mato)\b", "zomato"), (r"\b(swiggi|sweaty)\b", "swiggy")]
+
+
+def fix_mishear(t):
+    for pat, good in MISHEAR:
+        t = re.sub(pat, good, t)
+    return t
 
 
 BUDGET_RE = r"\b(?:under|below|within|upto|up to|budget|max|less than|around)\s*(?:rs\.?|₹)?\s*(\d[\d,]*)\s*(k|hazar|hazaar|thousand)?\b"
@@ -368,9 +445,17 @@ def clarify(kind, **fill):
 
 
 def rule_parse(text):
-    t = norm(text)
+    t = fix_mishear(norm(text))
     if not t:
         return None
+
+    # "save Tanish number 9876543210" / "तनिश का नंबर 98765 43210 सेव करो"
+    num = norm_number(t)
+    if num and has(t, r"\b(save|add|sev|number|naam)\b"):
+        m = re.search(r"\b(?:save|add|sev)?\s*" + NAME + r"\s+(?:ka|ki|ke|kaa)?\s*(?:mobile\s+)?number", t)
+        who = find_contact(t) or (m.group(1) if m and m.group(1) not in NAME_STOP else None)
+        if who:
+            return {"intent": "save_contact", "to": who, "number": num}
 
     if has(t, r"^(cancel|stop|ruko|nahi|no)$"):
         return {"intent": "chat", "reply": "Okay, cancelled.", "reply_hi": "ठीक है, रहने दिया।"}
@@ -582,6 +667,13 @@ def rule_parse(text):
         m = re.search(r"\b(saying|that|ki|bolo|likho)\b(.*)$", t)
         return {"intent": "ig_dm", "to": who, "text": m.group(2).strip() if m else ""}
 
+    # "open Tanish chat" / "tanish ki chat kholo" (WhatsApp is the default chat app)
+    if has(t, r"\bchat\b") and not has(t, r"\b(instagram|insta|chatgpt|gpt|claude|gemini|ai)\b"):
+        who = guess_name(t)
+        if who:
+            m = re.search(r"\b(saying|that|bolo|likho)\b(.*)$", t)
+            return {"intent": "whatsapp", "text": m.group(2).strip() if m else "", "to": who}
+
     # instagram DM (before whatsapp: both use "message")
     if has(t, r"\b(instagram|insta)\b") and has(t, r"\b(message|msg|dm|text|bhejo|send|chat|reply)\b"):
         who = find_contact(t)
@@ -591,7 +683,7 @@ def rule_parse(text):
 
     # whatsapp / message
     if has(t, r"\b(whatsapp|message|msg|text|bhejo)\b"):
-        who = find_contact(t)
+        who = guess_name(t)
         m = re.search(r"\b(saying|that|ki|bolo|likho|:)\b(.*)$", t)
         body = m.group(2).strip() if m else strip_words(t, ["send", "a", "message", "msg", "on", "whatsapp",
                                                             "open", "to", "bhejo", "kholo", "text", "karo",
@@ -603,9 +695,9 @@ def rule_parse(text):
     # call
     if has(t, r"\b(call|dial|phone|ring)\b"):
         digits = re.sub(r"\D", "", t)
-        who = find_contact(t)
+        who = find_contact(t) or (guess_name(t) if len(digits) < 5 else None)
         if len(digits) < 5 and who:
-            return {"intent": "call", "number": CONTACTS.get(who, ""), "to": who}
+            return {"intent": "call", "number": all_contacts().get(who, ""), "to": who}
         if len(digits) < 5:
             return clarify("call")
         return {"intent": "call", "number": digits}
@@ -682,8 +774,9 @@ def out(intent, speak, url=None, data=None):
             "app_url": android_link(url), "data": data}
 
 
-def execute(p, raw_text):
-    hi = re.search(r"[\u0900-\u097F]", raw_text) is not None   # user spoke Hindi -> answer in Hindi
+def execute(p, raw_text, lang=None):
+    # answer in the language the user picked with the हि · EN switch (else: the script they spoke in)
+    hi = (lang == "hi") if lang in ("hi", "en") else re.search(r"[\u0900-\u097F]", raw_text) is not None
 
     def T(en, hin):
         return hin if hi else en
@@ -878,20 +971,33 @@ def execute(p, raw_text):
     if p.get("to") and hi:
         p = dict(p, _hi=HI_NAMES.get(p["to"], p["to"].title()))
 
-    if i == "call" and p.get("to") and not p.get("number"):
-        who = p.get("_hi") or p["to"].title()
-        return out(i, T(f"{who}'s number isn't saved yet. Opening the dialer", f"{who} का नंबर सेव नहीं है, फोन खोल रही हूं"), "tel:")
+    if i == "save_contact":
+        who, num = p["to"], p["number"]
+        return out(i, T(f"Saved {who.title()}'s number", f"{who} का नंबर याद रख लिया"),
+                   data={"save_contact": {"name": who, "number": num}})
+
+    if i in ("call", "whatsapp") and p.get("to") and not (p.get("number") or all_contacts().get(p["to"])):
+        who = p["to"]
+        mode = "call" if i == "call" else "wa"
+        text = (p.get("text") or "").replace("|", " ")
+        q_ = T(f"I don't have {who.title()}'s number yet. Say the number, I'll remember it.",
+               f"{who} का नंबर मेरे पास नहीं है। नंबर बोलिए, मैं याद रख लूंगी।")
+        return {"intent": "clarify", "speak": q_, "action": "listen", "url": None, "app_url": None,
+                "data": {"options": [], "pending": f"__setnum|{mode}|{who}|{text}|{{}}", "question": q_}}
 
     if i == "call" and p.get("to"):
         who = p.get("_hi") or p["to"].title()
-        return out(i, T(f"Calling {who}", f"{who} को कॉल लगा रही हूं"), f"tel:+{p['number']}")
+        num = p.get("number") or all_contacts().get(p["to"], "")
+        return out(i, T(f"Calling {who}", f"{who} को कॉल लगा रही हूं"), f"tel:+{num}", data=p.get("_save"))
 
     if i == "whatsapp" and p.get("to"):
         who, text = p.get("_hi") or p["to"].title(), p.get("text", "")
-        num = CONTACTS.get(p["to"], "")
+        num = all_contacts().get(p["to"], "")
         if num:
-            return out(i, T(f"Your message to {who} is ready. Just tap send", f"{who} के लिए मैसेज तैयार है, बस भेजें दबाइए"),
-                       f"https://wa.me/{num}?text={q(text)}")
+            if text:
+                return out(i, T(f"Your message to {who} is ready. Just tap send", f"{who} के लिए मैसेज तैयार है, बस भेजें दबाइए"),
+                           f"https://wa.me/{num}?text={q(text)}", data=p.get("_save"))
+            return out(i, T(f"Opening {who}'s chat", f"{who} की चैट खोल रही हूं"), f"https://wa.me/{num}", data=p.get("_save"))
         return out(i, T(f"{who}'s number isn't saved. Pick {who} in WhatsApp", f"{who} का नंबर सेव नहीं है, व्हाट्सएप में {who} चुनिए"),
                    f"https://wa.me/?text={q(text)}")
 
@@ -923,7 +1029,7 @@ def execute(p, raw_text):
 
     # last resort: a short unclear command -> ask back; a longer one -> Google it
     if len(raw_text.split()) <= 3 and not p:
-        return execute(dict(clarify("unknown"), _lang=p.get("_lang") if p else None), raw_text)
+        return execute(dict(clarify("unknown"), _lang=lang), raw_text, lang)
     return out("search", T("Here's what I found", "यह मिला"), f"https://www.google.com/search?q={q(raw_text)}")
 
 
@@ -931,6 +1037,7 @@ class Command(BaseModel):
     text: str
     pending: str | None = None   # follow-up: the earlier request with {} where this answer goes
     lang: str | None = None
+    contacts: dict[str, str] | None = None   # numbers saved on the user's phone
 
 
 @app.get("/ai-test")
@@ -964,9 +1071,27 @@ def command(cmd: Command):
 
 
 def handle(cmd: Command):
+    REQ_CONTACTS.set({k.lower().strip(): norm_number(v) for k, v in (cmd.contacts or {}).items() if k})
     text = (cmd.text or "").strip()
     if not text:
         return out("error", "I didn't hear anything. Try again.")
+    if cmd.pending and cmd.pending.startswith("__setnum|"):
+        _, mode, who, body, _ = cmd.pending.split("|", 4)
+        if has(norm(text), r"^(cancel|stop|ruko|nahi|no|rehne do)$"):
+            return execute({"intent": "chat", "reply": "Okay, cancelled.", "reply_hi": "ठीक है, रहने दिया।"}, text, cmd.lang)
+        num = norm_number(text)
+        if not num:
+            res = execute({"intent": "call" if mode == "call" else "whatsapp", "to": who, "text": body}, text, cmd.lang)
+            res["speak"] = ("नंबर समझ नहीं आया। दस अंकों का नंबर धीरे-धीरे बोलिए।" if cmd.lang == "hi"
+                            else "I didn't catch the number. Please say the 10 digits slowly.")
+            return res
+        save = {"save_contact": {"name": who, "number": num}}
+        p = {"intent": "call", "to": who, "number": num} if mode == "call" else {"intent": "whatsapp", "to": who, "text": body}
+        p["_save"] = save
+        REQ_CONTACTS.set({**REQ_CONTACTS.get(), who: num})
+        res = execute(p, text, cmd.lang)
+        res["heard"] = text
+        return res
     if cmd.pending and "{}" in cmd.pending and not has(norm(text), r"^(cancel|stop|ruko)$"):
         text = re.sub(r"\s+", " ", cmd.pending.replace("{}", text)).strip()
     p = rule_parse(text)
@@ -978,7 +1103,7 @@ def handle(cmd: Command):
             p, source = llm_parse(text), "llm"
         except Exception as e:
             print("LLM failed:", e)
-    res = execute(p or {}, text)
+    res = execute(p or {}, text, cmd.lang)
     res["source"] = source if p else "fallback"
     res["heard"] = text
     print(f"[{res['source']}] {text!r} -> {res['intent']} | {res['speak']} | {res['url']}")
@@ -1210,7 +1335,8 @@ const T={hi:{lang:"hi-IN",sw:"<b>हि</b> · EN",g:["सुप्रभात"
   idle:"Tap and speak",listen:"Listening…",think:"One moment…",err:"I couldn't hear you. Tap again.",net:"Connection problem. Please try again.",open:"Open",chrome:"Please open in Chrome",
   ask:"✨ AI",back:"✕ AI",askq:"Ask me anything",askg:"I'll explain",askh:"e.g. Is this message a scam?"}};
 let MODE="do",HIST=[],PENDING=null;
-let L="hi",busy=false,rec=null;
+const LS={get:(k,d)=>{try{const v=localStorage.getItem(k);return v===null?d:JSON.parse(v)}catch(e){return d}},set:(k,v)=>{try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+let L=LS.get("vaani_lang","hi"),busy=false,rec=null,BOOK=LS.get("vaani_contacts",{});
 const $=id=>document.getElementById(id),B=document.body;
 function show(said,line,opts){opts=opts||{};$("said").textContent=said||"";const l=$("line");l.textContent=line;l.className=line.length>40?"small fade":"fade";
  const p=$("price");if(opts.price){p.innerHTML="";p.append(opts.price);const s=document.createElement("small");s.textContent=opts.cur;p.append(s);p.style.display="block";p.className="fade"}else p.style.display="none";
@@ -1229,16 +1355,17 @@ function say(t,done){let f=false;const fin=()=>{if(!f){f=true;done&&done()}};
 async function send(text){if(busy)return;busy=true;B.classList.add("thinking");show(text,T[L].think);$("hint").textContent="";
  try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),MODE==="ask"?20000:12000);
   const pend=PENDING;PENDING=null;hideOpts();
-  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text,pending:pend,lang:L};
+  const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text,pending:pend,lang:L,contacts:BOOK};
   const r=await fetch(ep,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(payload),signal:ctl.signal});clearTimeout(to);
   if(!r.ok)throw new Error("Server "+r.status);
   const d=await r.json();B.classList.remove("thinking");const isAndroid=/Android/i.test(navigator.userAgent);const target=(isAndroid&&d.app_url)?d.app_url:d.url;const go=d.action==="open_url"&&target;
   const price=d.intent==="stock"&&d.data&&d.data.price?Number(d.data.price).toLocaleString("en-IN",{maximumFractionDigits:2}):null;
   if(d.data&&d.data.copy){try{navigator.clipboard.writeText(d.data.copy)}catch(e){}}
+  if(d.data&&d.data.save_contact){const c=d.data.save_contact;BOOK[c.name]=c.number;LS.set("vaani_contacts",BOOK)}
   if(d.action==="listen"){const q=d.data||{};PENDING=q.pending||null;show(text,"");
    const l=$("line");l.textContent=d.speak;l.className="question fade";showOpts(q.options||[]);
    $("hint").textContent=L==="hi"?"बोलिए, या कोई बटन दबाइए":"Speak, or tap an answer";
-   busy=false;say(d.speak,()=>{if(PENDING&&!rec)setTimeout(()=>{try{startListen()}catch(e){}},250)});return}
+   busy=false;say(d.speak,()=>{if(PENDING&&!rec)setTimeout(()=>{try{startListen(false)}catch(e){}},250)});return}
   if(d.action==="pick_file"){show(text,"",{pick:true});status("speak");say(d.speak,()=>{$("line").textContent=""});$("hint").textContent=T[L].idle;busy=false;return}
   show(text,"",{price:price,cur:d.data&&d.data.currency==="INR"?"₹":(d.data&&d.data.currency)||""});status("speak");
   if(MODE==="ask"){HIST.push({role:"user",content:text},{role:"assistant",content:d.speak});HIST=HIST.slice(-6);$("hint").textContent=T[L].askq}
@@ -1254,18 +1381,48 @@ function showOpts(list){const o=$("opts");o.innerHTML="";list.forEach(x=>{const 
  b.onclick=()=>{if(rec){try{rec.abort()}catch(e){}rec=null;B.classList.remove("listening")}speechSynthesis.cancel();send(x)};o.appendChild(b)});
  o.style.display=list.length?"flex":"none"}
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
-$("mic").onclick=()=>startListen();
-function startListen(){if(rec){rec.stop();return}if(busy)return;
+$("mic").onclick=()=>startListen(false);
+let AC=null;
+function beep(){try{AC=AC||new (window.AudioContext||window.webkitAudioContext)();const o=AC.createOscillator(),g=AC.createGain();
+ o.frequency.value=880;g.gain.setValueAtTime(.0001,AC.currentTime);g.gain.exponentialRampToValueAtTime(.25,AC.currentTime+.02);
+ g.gain.exponentialRampToValueAtTime(.0001,AC.currentTime+.15);o.connect(g);g.connect(AC.destination);o.start();o.stop(AC.currentTime+.16)}catch(e){}}
+// a sentence that stops on "ko / ki / and / to…" isn't finished: keep listening and join the parts
+const DANGLING=/(^|\s)(ko|ki|ka|ke|se|par|pe|aur|to|and|the|on|in|for|with|of|mein|me|ya|or|को|की|का|के|से|पर|पे|और|में|या)$/i;
+// "poora galat hai" / "wrong" / "phir se bolti hoon" -> forget what was said and listen again
+const RESET=/((poora|pura|sab|bilkul|पूरा|सब|बिल्कुल)\s*(galat|गलत)|(galat|गलत)\s*(hai|है|ho gaya|हो गया|bol diya|बोल दिया)|\b(wrong|start again|scratch that|cancel that)\b|(phir|fir|फिर)\s*(se|से)\s*(bolta|bolti|boliye|bolo|बोलता|बोलती|बोलिए|बोलो)|(dobara|दोबारा)\s*(bolta|bolti|bolo|बोलता|बोलती|बोलो))/gi;
+function afterReset(t){let last=-1,m;RESET.lastIndex=0;while((m=RESET.exec(t))){last=m.index+m[0].length}
+ return last<0?null:t.slice(last).replace(/^[\s,.।]*((hoon|hu|hai|he|हूं|हूँ|है)(?=\s|$))?[\s,.।]*/i,"").trim()}
+let HEARD="",RETRY=0,STOPPED=false,RESETS=0;
+function startListen(cont){if(rec){STOPPED=true;rec.stop();return}if(busy)return;
  if(!SR){$("hint").textContent=T[L].chrome;return}
- speechSynthesis.cancel();rec=new SR();rec.lang=T[L].lang;rec.interimResults=true;let final="";
- rec.onstart=()=>{B.classList.add("listening");show("","…");$("hint").textContent=T[L].listen};
- rec.onresult=e=>{let t="";for(const x of e.results){t+=x[0].transcript;if(x.isFinal)final=t}$("line").textContent=t;$("line").className=t.length>40?"small":""};
- rec.onerror=()=>{};
- rec.onend=()=>{B.classList.remove("listening");rec=null;if(final.trim())send(final.trim());
+ if(!cont){HEARD="";RETRY=0;RESETS=0}STOPPED=false;
+ speechSynthesis.cancel();rec=new SR();rec.lang=T[L].lang;rec.interimResults=true;rec.maxAlternatives=3;rec.continuous=false;
+ let final="",interim="",errored="";
+ rec.onstart=()=>{B.classList.add("listening");if(!cont){beep();show("",HEARD||"…")}$("hint").textContent=T[L].listen};
+ rec.onresult=e=>{let f="",im="";for(const x of e.results){let best=x[0];for(let k=1;k<x.length;k++)if((x[k].confidence||0)>(best.confidence||0))best=x[k];
+   if(x.isFinal)f+=best.transcript;else im+=best.transcript}
+  final=f;interim=im;
+  if(afterReset(HEARD+" "+f+" "+im)!==null){try{rec.stop()}catch(e){}}
+  const live=(HEARD+" "+f+" "+im).trim();$("line").textContent=live;$("line").className=live.length>40?"small":""};
+ rec.onerror=e=>{errored=e.error||"err"};
+ rec.onend=()=>{rec=null;const got=(final||interim).trim();
+  if(got)HEARD=(HEARD+" "+got).trim();
+  const rest=afterReset(HEARD);
+  if(rest!==null&&!STOPPED&&RESETS<4){RESETS++;RETRY=0;HEARD=rest;   // user said "galat hai": start over
+   if(!rest){beep();show("",L==="hi"?"ठीक है, फिर से बोलिए":"Okay, say it again")}
+   try{return startListen(true)}catch(e){}}
+  if(rest!==null)HEARD=rest;
+  // elderly users pause: if nothing was heard yet, or the sentence is unfinished, listen once more
+  if(!STOPPED&&RETRY<2&&((!HEARD&&errored==="no-speech")||(HEARD&&DANGLING.test(HEARD)))){RETRY++;
+   $("hint").textContent=HEARD?(L==="hi"?"बोलते रहिए…":"Go on…"):(L==="hi"?"फिर से बोलिए…":"Please speak…");
+   try{return startListen(true)}catch(e){}}
+  B.classList.remove("listening");const said=HEARD;HEARD="";
+  if(said)send(said);
+  else if(errored==="not-allowed"||errored==="service-not-allowed"){show("",L==="hi"?"माइक की अनुमति दीजिए":"Please allow the microphone");$("hint").textContent=""}
   else if(PENDING){$("hint").textContent=L==="hi"?"माइक दबाकर जवाब दीजिए, या कोई बटन दबाइए":"Tap the mic to answer, or tap a button"}
   else{show("",T[L].err);$("hint").textContent=T[L].idle}};
  rec.start()}
-$("lang").onclick=()=>{L=L==="hi"?"en":"hi";greet()};
+$("lang").onclick=()=>{L=L==="hi"?"en":"hi";LS.set("vaani_lang",L);greet()};
 $("pick").onclick=()=>$("file").click();
 $("file").onchange=()=>{const f=$("file").files[0];$("file").value="";if(!f)return;
  if(f.size>15*1024*1024){show(f.name,L==="hi"?"फाइल बहुत बड़ी है":"File is too big");return}
