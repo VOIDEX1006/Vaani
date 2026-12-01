@@ -212,7 +212,8 @@ def android_link(url):
     host_path = rest.replace("www.", "", 1)
     if host_path.startswith("open.spotify.com"):   # Spotify's app ignores web /search links -> use spotify: links
         m = re.match(r"open\.spotify\.com/search/(.+)", host_path)
-        target = ("search:" + m.group(1)) if m else "home"
+        k = re.match(r"open\.spotify\.com/(track|album|artist|playlist|episode|show)/([A-Za-z0-9]+)", host_path)
+        target = ("search:" + m.group(1)) if m else (f"{k.group(1)}:{k.group(2)}" if k else "home")
         return f"intent:{target}#Intent;scheme=spotify;package=com.spotify.music;S.browser_fallback_url={q(url, safe='')};end"
     pkg = next((p for k, p in sorted(PACKAGES.items(), key=lambda kv: -len(kv[0])) if host_path.startswith(k)), None)
     if not pkg:
@@ -444,6 +445,358 @@ def clarify(kind, **fill):
             "template": re.sub(r"\s+", " ", template).strip()}
 
 
+# ================= Live lookups (song that actually plays, prices inside Vaani) =================
+UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0 Mobile Safari/537.36", "Accept-Language": "en-IN,en;q=0.9,hi;q=0.8"}
+GENRE = set("""hindi punjabi english bhojpuri tamil telugu marathi gujarati bengali haryanvi rajasthani old purane purana
+new naye naya latest romantic sad party bhakti devotional lofi 90s 80s 70s retro workout happy dance sufi ghazal
+trending top hit hits best love bollywood हिंदी हिन्दी पंजाबी अंग्रेजी भोजपुरी पुराने पुराना नए नया नई रोमांटिक भक्ति
+दर्द भरे सैड पार्टी सूफी ग़ज़ल गजल लेटेस्ट ट्रेंडिंग""".split())
+LATEST = r"\b(latest|newest|new|naya|naye|nayi|recent|abhi ka|aaj ka)\b"
+
+
+def song_query(q_):
+    """'hindi' -> 'hindi songs' (a language/genre alone is not a song name)."""
+    words = q_.split()
+    if words and all(w in GENRE for w in words):
+        return q_ + (" गाने" if re.search(r"[\u0900-\u097F]", q_) else " songs")
+    return q_
+
+
+_SPOT = {"token": None, "exp": 0}
+
+
+def _spotify_token():
+    import time, httpx
+    cid, sec = os.getenv("SPOTIFY_CLIENT_ID", "").strip(), os.getenv("SPOTIFY_CLIENT_SECRET", "").strip()
+    if not (cid and sec):
+        return None
+    if _SPOT["token"] and _SPOT["exp"] > time.time() + 30:
+        return _SPOT["token"]
+    r = httpx.post("https://accounts.spotify.com/api/token", data={"grant_type": "client_credentials"},
+                   auth=(cid, sec), timeout=5)
+    r.raise_for_status()
+    j = r.json()
+    _SPOT.update(token=j["access_token"], exp=time.time() + j.get("expires_in", 3600))
+    return _SPOT["token"]
+
+
+def spotify_track(query):
+    """(track_id, 'Song - Artist') for a spoken request, or None. Uses Spotify's API if keys are set,
+    otherwise looks the song up on the web."""
+    import httpx
+    latest = has(query, LATEST)
+    clean = re.sub(LATEST + r"|\b(song|songs|gaana|gana)\b", " ", query).strip()
+    clean = re.sub(r"\s+", " ", clean)
+    try:
+        tok = _spotify_token()
+        if tok:
+            H = {"Authorization": f"Bearer {tok}"}
+            api = "https://api.spotify.com/v1"
+            if latest:
+                a = httpx.get(f"{api}/search", params={"q": clean, "type": "artist", "limit": 1, "market": "IN"},
+                              headers=H, timeout=5).json()["artists"]["items"]
+                if a:
+                    albums = httpx.get(f"{api}/artists/{a[0]['id']}/albums",
+                                       params={"include_groups": "single,album", "market": "IN", "limit": 20},
+                                       headers=H, timeout=5).json()["items"]
+                    albums.sort(key=lambda x: x.get("release_date", ""), reverse=True)
+                    if albums:
+                        t = httpx.get(f"{api}/albums/{albums[0]['id']}/tracks", params={"limit": 1, "market": "IN"},
+                                      headers=H, timeout=5).json()["items"][0]
+                        return t["id"], f"{t['name']} - {a[0]['name']}"
+            items = httpx.get(f"{api}/search", params={"q": clean or query, "type": "track", "limit": 1, "market": "IN"},
+                              headers=H, timeout=5).json()["tracks"]["items"]
+            if items:
+                return items[0]["id"], f"{items[0]['name']} - {items[0]['artists'][0]['name']}"
+    except Exception as e:
+        print("spotify api failed:", e)
+    try:   # no keys: find the track page with a web search
+        r = httpx.get("https://html.duckduckgo.com/html/", params={"q": f"{clean or query} {'latest ' if latest else ''}site:open.spotify.com/track"},
+                      headers=UA, timeout=5, follow_redirects=True)
+        m = re.search(r"open\.spotify\.com(?:/intl-[a-z]+)?/track/([A-Za-z0-9]{22})", urllib.parse.unquote(r.text))
+        if m:
+            return m.group(1), None
+    except Exception as e:
+        print("spotify web lookup failed:", e)
+    return None
+
+
+def youtube_video(query, latest=False):
+    """First video id for a search, so YouTube opens straight into playback."""
+    import httpx
+    try:
+        params = {"search_query": query}
+        if latest:
+            params["sp"] = "CAI="   # sort by upload date
+        r = httpx.get("https://www.youtube.com/results", params=params, headers=UA, timeout=5, follow_redirects=True)
+        m = re.search(r'"videoId":"([\w-]{11})"', r.text)
+        return m.group(1) if m else None
+    except Exception as e:
+        print("youtube lookup failed:", e)
+        return None
+
+
+def flipkart_prices(query, limit=4):
+    """Top Flipkart results [(title, price, url)] read from the search page. Empty list if Flipkart blocks us."""
+    import httpx
+    try:
+        r = httpx.get("https://www.flipkart.com/search", params={"q": query}, headers=UA, timeout=6, follow_redirects=True)
+        html, out_, seen = r.text, [], set()
+        for m in re.finditer(r'href="(/([a-z0-9-]+)/p/(itm[0-9a-zA-Z]+)[^"]*)"', html):
+            path, slug, itm = m.groups()
+            if itm in seen:
+                continue
+            p = re.search(r"₹\s?([\d,]{2,})", html[m.end():m.end() + 4000])
+            if not p:
+                continue
+            seen.add(itm)
+            title = slug.replace("-", " ").strip().title()[:70]
+            out_.append({"title": title, "price": "₹" + p.group(1), "url": "https://www.flipkart.com" + path.replace("&amp;", "&")})
+            if len(out_) >= limit:
+                break
+        return out_
+    except Exception as e:
+        print("flipkart lookup failed:", e)
+        return []
+
+
+# ================= Smart Scam & UPI Guardian =================
+SCAM_RULES = [  # (pattern, weight, reason_en, reason_hi)
+    (r"(ask|asked|asking|maang|mang|manga|maangi|मांग|बता).{0,25}\b(otp|pin|cvv)\b|\b(otp|pin|cvv)\b.{0,25}(maang|mang|manga|asked|bata do|batao|मांग|बताओ)|ओटीपी.{0,20}(मांग|बता)",
+     45, "Someone asking for your OTP/PIN is always a fraud", "कोई OTP या PIN मांगे तो वह हमेशा धोखा है"),
+    (r"(bijli|बिजली|electricity|power|light|bill).{0,80}(cut|kat|disconnect|band|कट|काट|बंद)|(disconnect|कट).{0,60}(bijli|बिजली|electricity|power)",
+     40, "Threatens to cut your electricity", "बिजली काटने की धमकी दी है"),
+    (r"\b(otp|cvv|upi pin|atm pin|password)\b|ओटीपी|पिन बता", 35, "Asks for OTP or PIN", "OTP या PIN मांगा गया है"),
+    (r"(kyc|केवाईसी|pan ?card|aadhaar|आधार|पैन).{0,60}(update|block|expire|suspend|link|band|बंद|अपडेट)", 35,
+     "Asks you to update KYC/PAN", "KYC या PAN अपडेट के नाम पर डराया है"),
+    (r"\.apk\b|install (this|the) app|anydesk|teamviewer|quick ?support|rustdesk|screen ?share", 45,
+     "Asks you to install an app or share your screen", "कोई ऐप डलवाने या स्क्रीन दिखाने को कहा है"),
+    (r"https?://|www\.|bit\.ly|tinyurl|\b[a-z0-9-]+\.(xyz|top|site|online|link|info|in)/|लिंक|\blink\b", 20,
+     "Has a link to click", "इसमें लिंक है"),
+    (r"\b(urgent|immediately|turant|tonight|within 24|24 ?hours?|aaj raat|last date|final notice)\b|तुरंत|आज रात|जल्दी", 15,
+     "Rushes you to act fast", "जल्दी करने का दबाव है"),
+    (r"\b(lottery|prize|you (have )?won|jeet|jeeta|kbc|inaam|reward|lucky draw|cashback|gift voucher)\b|लॉटरी|इनाम|जीत", 35,
+     "Promises a prize or lottery", "इनाम या लॉटरी का लालच है"),
+    (r"digital arrest|\b(cbi|customs|narcotics|crime branch|trai|cyber cell|arrest warrant|money laundering|drugs)\b|डिजिटल अरेस्ट|गिरफ्तार|पुलिस",
+     45, "Pretends to be police/CBI (digital arrest)", "पुलिस या CBI बनकर डराया है (डिजिटल अरेस्ट)"),
+    (r"\b(parcel|courier|fedex|dhl)\b.{0,80}\b(seized|caught|illegal|customs|drugs)\b", 30,
+     "Fake parcel/customs story", "पार्सल पकड़े जाने की झूठी कहानी है"),
+    (r"(account|khata|खाता|card|sim).{0,50}(block|band|suspend|freeze|deactivat|बंद|ब्लॉक)", 35,
+     "Says your account/SIM will be blocked", "खाता या सिम बंद होने की धमकी है"),
+    (r"\b(refund|collect request|receive money|paise (lene|milne) ke liye|scan .{0,20} to receive)\b|पैसे लेने के लिए", 35,
+     "To receive money you never need a PIN", "पैसे लेने के लिए कभी PIN नहीं डालना पड़ता"),
+    (r"\b(work from home|part ?time job|like (the )?videos|daily (earn|income)|double your money|guaranteed return|crypto|trading tips)\b",
+     30, "Easy-money job or investment offer", "आसान कमाई या पैसा डबल करने का लालच है"),
+    (r"(new number|naya number|नया नंबर|accident|hospital|अस्पताल).{0,80}(money|paise|पैसे|send|bhejo|भेजो)", 30,
+     "Someone claiming to be family needs money", "कोई रिश्तेदार बनकर पैसे मांग रहा है"),
+    (r"(processing|registration|verification) (fee|charge)|\bfee\b.{0,30}\b(claim|release)", 30,
+     "Asks for a fee first", "पहले फीस मांगी गई है"),
+    (r"don'?t tell (anyone|family)|kisi ko mat batana|किसी को मत", 25, "Tells you to keep it secret", "किसी को न बताने को कहा है"),
+]
+SAFE_HINTS = r"do not share (it|this|your otp) with anyone|never share your otp|किसी के साथ साझा न करें"
+
+ASK_TRIGGER = (r"\b(fraud|scam|dhokha|fake|farzi|asli|sahi hai kya|sach hai kya|link daba|link dabau|link khol|"
+               r"otp maang|otp manga|digital arrest|kyc|lottery|bijli katne|bijli kat|account block|kya yeh sahi|"
+               r"is this (real|safe|fraud|a scam)|check (this|the) (message|sms)|message check)\b"
+               r"|धोखा|फर्जी|फ्रॉड|स्कैम|सही है क्या|असली है|लिंक दबा|ओटीपी मांग|बिजली कट|डिजिटल अरेस्ट")
+
+SCAM_LLM = """You protect elderly Indians from phone/SMS fraud (electricity cut SMS, KYC, digital arrest, lottery, OTP, fake job,
+UPI collect requests, relative-in-trouble). Judge the message or situation. Reply ONLY JSON:
+{"verdict":"fraud"|"suspicious"|"safe","reason_en":"one short sentence","reason_hi":"one short Hindi sentence in Devanagari"}"""
+
+
+def family_contact():
+    c = all_contacts()
+    for k in ["beta", "beti", "son", "daughter", "bete", "family", "papa", "mummy"]:
+        if c.get(k):
+            return k, c[k]
+    return (next(iter(c.items())) if c else (None, None))
+
+
+def scam_check(text, hi):
+    low = (text or "").lower()
+    probe = low + " " + norm(text or "")
+    score, reasons = 0, []
+    for pat, w, en, hn in SCAM_RULES:
+        if re.search(pat, probe, re.I):
+            if w == 35 and "OTP" in en and re.search(SAFE_HINTS, probe, re.I) and not re.search(r"https?://|call|share (the|your) otp with", probe):
+                continue   # a normal bank OTP SMS that itself says "do not share"
+            score += w
+            reasons.append(hn if hi else en)
+    level = "danger" if score >= 40 else ("caution" if score >= 20 else "safe")
+    if groq_key() and text and len(text) > 15:
+        try:
+            j = json.loads(groq_chat([{"role": "system", "content": SCAM_LLM}, {"role": "user", "content": text[:1500]}],
+                                     temperature=0, max_tokens=120, timeout=7, json_mode=True))
+            v = {"fraud": "danger", "suspicious": "caution", "safe": "safe"}.get(j.get("verdict"), level)
+            order = ["safe", "caution", "danger"]
+            if order.index(v) > order.index(level):
+                level = v
+            r = j.get("reason_hi" if hi else "reason_en")
+            if r and v != "safe" and r not in reasons:
+                reasons.insert(0, r)
+        except Exception as e:
+            print("scam llm failed:", e)
+    reasons = reasons[:4]
+    who, num = family_contact()
+    alert_txt = ("🚨 Vaani alert: mujhe yeh message/call aaya hai. Vaani ke hisaab se yeh fraud ho sakta hai. "
+                 "Ek baar dekh lo, main kuch nahi dabaunga:\n\n" + (text or "")[:400])
+    alert_url = f"https://wa.me/{num}?text={q(alert_txt)}" if num else f"https://wa.me/?text={q(alert_txt)}"
+    fam = (who or "").title() if who else ("परिवार" if hi else "family")
+    if level == "danger":
+        title = "धोखा है! लिंक मत दबाइए" if hi else "This is a FRAUD. Don't click."
+        speak = ("घबराइए मत। यह धोखा है। " + (reasons[0] + "। " if reasons else "") +
+                 "कोई लिंक मत दबाइए, कोई OTP या PIN मत बताइए, और पैसे मत भेजिए। नीचे बटन दबाकर अपने घरवालों को बता दीजिए।") if hi else \
+                ("Don't worry. This is a fraud. " + (reasons[0] + ". " if reasons else "") +
+                 "Do not click any link, never share OTP or PIN, and don't send money. Tap the button to tell your family.")
+        advice = (["लिंक मत दबाइए", "OTP / PIN किसी को मत बताइए", "पैसे मत भेजिए", "शक हो तो 1930 पर कॉल करें (साइबर हेल्पलाइन)"] if hi else
+                  ["Don't click the link", "Never share OTP / PIN", "Don't send money", "Report: call 1930 (cyber helpline)"])
+    elif level == "caution":
+        title = "सावधान! यह संदिग्ध है" if hi else "Careful, this looks suspicious"
+        speak = ("सावधान रहिए। यह मैसेज संदिग्ध लग रहा है। " + (reasons[0] + "। " if reasons else "") +
+                 "जब तक घरवालों से पूछ न लें, कुछ मत दबाइए।") if hi else \
+                ("Be careful, this looks suspicious. " + (reasons[0] + ". " if reasons else "") +
+                 "Don't tap anything until you ask your family.")
+        advice = ["घरवालों से पूछिए", "लिंक मत दबाइए", "OTP किसी को मत बताइए"] if hi else ["Ask your family first", "Don't click links", "Never share OTP"]
+    else:
+        title = "कोई खतरा नहीं दिखा" if hi else "No fraud signs found"
+        speak = ("इसमें धोखे के कोई निशान नहीं दिखे। फिर भी OTP या PIN कभी किसी को मत बताइए।" if hi else
+                 "I don't see signs of fraud. Still, never share your OTP or PIN with anyone.")
+        advice = ["OTP / PIN कभी किसी को न बताएं"] if hi else ["Never share OTP / PIN"]
+    return {"intent": "scam", "speak": speak, "action": "none", "url": None, "app_url": None,
+            "data": {"card": "scam", "level": level, "title": title, "reasons": reasons, "advice": advice,
+                     "message": (text or "")[:500], "alert_url": alert_url, "alert_app_url": android_link(alert_url),
+                     "alert_label": (f"{fam} को WhatsApp पर बताएं" if hi else f"Alert {fam} on WhatsApp")}}
+
+
+UPI_APPS = {"gpay": ("Google Pay", "com.google.android.apps.nbu.paisa.user"), "phonepe": ("PhonePe", "com.phonepe.app"),
+            "paytm": ("Paytm", "net.one97.paytm"), "bhim": ("BHIM", "in.org.npci.upiapp")}
+PAY_VERB = (r"\b(pay|payment|bhej|bhejna|bhejne|bhejni|bhejo|bhejiye|transfer|send|de do|dena hai|upi|gpay|google pay|"
+            r"phonepe|phone pe|paytm|bhim)\b|भेज|पेमेंट|ट्रांसफर")
+NOT_PAY = r"\b(under|below|budget|price|kitne ka|kitna ka|sasta|tak ka|share|stock|bhav|rate|ticket|hotel)\b|तक का|कीमत|दाम"
+
+
+def parse_amount(t):
+    t = t.replace(",", "")
+    m = re.search(r"(?:rs\.?|₹|inr)?\s*(\d+(?:\.\d+)?)\s*(k|hazar|hazaar|thousand|lakh|lac|हजार|हज़ार|लाख)?", t)
+    if not m:
+        return None
+    n = float(m.group(1))
+    mult = {"k": 1e3, "hazar": 1e3, "hazaar": 1e3, "thousand": 1e3, "हजार": 1e3, "हज़ार": 1e3, "lakh": 1e5, "lac": 1e5, "लाख": 1e5}
+    n *= mult.get((m.group(2) or "").lower(), 1)
+    return int(n) if n == int(n) else round(n, 2)
+
+
+def parse_upi(raw):
+    t = re.sub(r"\s*(at the rate|at ?the ?rate of|एट द रेट)\s*", "@", (raw or "").lower().translate(DEV_DIGITS))
+    nt = norm(t)
+    if not re.search(r"\d", nt) or not re.search(PAY_VERB, t + " " + nt) or re.search(NOT_PAY, nt):
+        return None
+    if not re.search(r"(rs\.?|₹|rupee|rupay|rupaye|rupiya|रुपये|रुपए|रुपया|paise|पैसे|\bpay\b|payment|upi|gpay|phonepe|paytm|transfer|ट्रांसफर|पेमेंट)", t + " " + nt):
+        return None
+    amt = parse_amount(nt)
+    if not amt or amt <= 0:
+        return None
+    vpa = re.search(r"\b([a-z0-9.\-_]{2,})@([a-z]{2,})\b", t)
+    app_ = next((k for k, pat in [("phonepe", r"phone ?pe|फोनपे|फोन पे"), ("paytm", r"paytm|पेटीएम"), ("bhim", r"\bbhim\b|भीम")] if re.search(pat, t)), "gpay")
+    payee = None
+    m = re.search(r"^(.*?)\s+(?:ko|को)(?=\s|$)", t) or re.search(r"^(.*?)\s+(?:ko|को)(?=\s|$)", nt)
+    if m:
+        payee = m.group(1)
+    else:
+        m = re.search(r"\bto\s+(.+?)(?:\s+(?:on|via|using|through|by)\b.*)?$", nt)
+        payee = m.group(1) if m else None
+    if payee:
+        payee = re.sub(r"(rs\.?|₹)?\s*\d[\d.,]*\s*(k|hazar|thousand|lakh|rupees?|rupaye|rupay|rs)?", " ", payee)
+        payee = strip_words(payee, ["pay", "send", "transfer", "please", "vaani", "mujhe", "main", "mai", "maine", "aaj", "abhi",
+                                    "google", "gpay", "phonepe", "paytm", "upi", "se", "par", "pe", "ke", "liye", "rupees", "rupaye",
+                                    "rupee", "payment", "karna", "karni", "hai", "the", "a", "money", "paise"]).strip()
+        payee = re.sub(r"[a-z0-9.\-_]+@[a-z]+", "", payee).strip() or None
+    if vpa and not payee:
+        payee = vpa.group(1)
+    return {"amount": amt, "payee": payee, "vpa": vpa.group(0) if vpa else None, "app": app_}
+
+
+def fmt_inr(n):
+    s = f"{int(n)}" if n == int(n) else f"{n:.2f}"
+    whole, _, dec = s.partition(".")
+    if len(whole) > 3:
+        head, tail = whole[:-3], whole[-3:]
+        head = re.sub(r"(\d)(?=(\d\d)+$)", r"\1,", head)
+        whole = head + "," + tail
+    return whole + ("." + dec if dec else "")
+
+
+def upi_confirm(u, hi):
+    amt, payee = u["amount"], (u.get("payee") or "")
+    who = payee.title() if payee and payee.isascii() else payee
+    who = who or ("इस व्यक्ति" if hi else "this person")
+    app_name = UPI_APPS[u["app"]][0]
+    big = amt >= 10000
+    if hi:
+        speak = (f"रुकिए। आप {who} को {fmt_inr(amt)} रुपये भेज रहे हैं। {fmt_inr(amt)}, {fmt_inr(amt * 10)} नहीं। "
+                 + ("यह बड़ी रकम है, एक बार घरवालों से पूछ लीजिए। " if big else "")
+                 + "सही है तो हाँ बोलिए।")
+    else:
+        speak = (f"Wait. You are sending {fmt_inr(amt)} rupees to {who}. {fmt_inr(amt)}, not {fmt_inr(amt * 10)}. "
+                 + ("This is a big amount, please check with your family once. " if big else "")
+                 + "Say yes if this is correct.")
+    pend = "__upi|" + "|".join([str(amt), (payee or "").replace("|", " "), u.get("vpa") or "", u["app"]]) + "|{}"
+    return {"intent": "clarify", "speak": speak, "action": "listen", "url": None, "app_url": None,
+            "data": {"options": ["हाँ", "नहीं"] if hi else ["Yes", "No"], "pending": pend, "question": speak,
+                     "card": "upi", "amount": fmt_inr(amt), "digits": len(str(int(amt))), "payee": who, "app": app_name,
+                     "big": big, "tenx": fmt_inr(amt * 10)}}
+
+
+def upi_go(amt, payee, vpa, app_, hi):
+    name, pkg = UPI_APPS.get(app_, UPI_APPS["gpay"])
+    if vpa:
+        url = f"upi://pay?pa={q(vpa, safe='@')}&pn={q(payee or vpa)}&am={amt}&cu=INR"
+        app_url = f"intent://pay?pa={q(vpa, safe='@')}&pn={q(payee or vpa)}&am={amt}&cu=INR#Intent;scheme=upi;end"
+        speak = (f"ठीक है। {fmt_inr(amt)} रुपये भरकर पेमेंट ऐप खुल रहा है। PIN सिर्फ आप खुद डालिए, किसी को मत बताइए।" if hi else
+                 f"Okay. Opening your payment app with {fmt_inr(amt)} rupees filled in. Enter your PIN yourself, never tell anyone.")
+    else:
+        url = f"https://play.google.com/store/apps/details?id={pkg}"
+        app_url = f"intent:#Intent;package={pkg};S.browser_fallback_url={q(url, safe='')};end"
+        speak = (f"ठीक है। {name} खोलिए और ध्यान से {fmt_inr(amt)} डालिए। PIN सिर्फ आप खुद डालिए, किसी को मत बताइए।" if hi else
+                 f"Okay. Open {name} and carefully enter {fmt_inr(amt)}. Enter your PIN yourself, never tell anyone.")
+    return {"intent": "upi", "speak": speak, "action": "open_url", "url": url, "app_url": app_url,
+            "data": {"card": "upi_ok", "amount": fmt_inr(amt), "payee": payee, "app": name}}
+
+
+# ---------------- Answers inside Vaani (no redirect) ----------------
+QUESTION = (r"^(who|what|whats|what's|when|where|why|how|which|is|are|can|does|do|should|tell me|explain|meaning)\b|"
+            r"\b(kya hai|kya hota|kaun hai|kaun tha|kaise|kyon|kyu|kab|kahan|kitna|kitne|matlab|batao|samjhao|bataiye)\b|"
+            r"क्या है|क्या होता|कौन है|कैसे|क्यों|कब|कहां|कितना|मतलब|बताओ|समझाओ|\?$")
+
+
+def inline_answer(text, hi):
+    reply = groq_chat([{"role": "system", "content": ASK_SYSTEM + "\nAnswer the question directly and correctly in 2-3 short sentences."},
+                       {"role": "user", "content": text}], temperature=0.3, max_tokens=200, timeout=10).strip()
+    url = f"https://www.google.com/search?q={q(text)}"
+    return {"intent": "answer", "speak": reply, "action": "none", "url": None, "app_url": None,
+            "data": {"card": "answer", "question": text, "answer": reply, "more_url": url,
+                     "more_label": "गूगल पर और देखें" if hi else "More on Google"}}
+
+
+def price_card(product, hi):
+    items = flipkart_prices(product)
+    fk = f"https://www.flipkart.com/search?q={q(product)}"
+    cmp_ = f"https://www.google.com/search?tbm=shop&q={q(product)}&tbs=p_ord:p"
+    if items:
+        low = items[0]["price"]
+        speak = (f"फ्लिपकार्ट पर {product} लगभग {low} से मिल रहा है। नीचे दाम दिखा दिए हैं।" if hi else
+                 f"On Flipkart, {product} starts around {low}. I've listed the prices below.")
+    else:
+        speak = (f"अभी दाम नहीं ला पाई। नीचे बटन से फ्लिपकार्ट पर देखिए।" if hi else
+                 f"I couldn't load prices right now. Tap below to see them on Flipkart.")
+    return {"intent": "prices", "speak": speak, "action": "none", "url": None, "app_url": None,
+            "data": {"card": "prices", "product": product, "items": items, "open_url": fk, "open_app_url": android_link(fk),
+                     "compare_url": cmp_, "label": "फ्लिपकार्ट पर खोलें" if hi else "Open on Flipkart",
+                     "compare_label": "सभी दुकानों से तुलना" if hi else "Compare all stores"}}
+
+
 def rule_parse(text):
     t = fix_mishear(norm(text))
     if not t:
@@ -459,6 +812,28 @@ def rule_parse(text):
 
     if has(t, r"^(cancel|stop|ruko|nahi|no)$"):
         return {"intent": "chat", "reply": "Okay, cancelled.", "reply_hi": "ठीक है, रहने दिया।"}
+
+    # ---- Guardian: "bijli katne ka message aaya hai, link dabau kya?" ----
+    if has(t, ASK_TRIGGER) or re.search(ASK_TRIGGER, text or ""):
+        return {"intent": "scam_check", "text": text}
+
+    # ---- Guardian: UPI double-check before paying ----
+    u = parse_upi(text)
+    if u:
+        return {"intent": "upi", "u": u}
+
+    # ---- prices inside Vaani: "iPhone 15 ka price kya hai" / "price of boAt earbuds on flipkart" ----
+    if has(t, r"\b(price|prices|kitne ka|kitna ka|kitne ki|kitni ki|daam|dam|keemat|kimat|cost|rate)\b|कीमत|दाम") and \
+            not has(t, r"\b(share|shares|stock|stocks|nifty|sensex|bhav|gold|silver|sona|chandi|petrol|diesel|bitcoin|crypto|"
+                       r"ticket|tickets|hotel|hotels|flight|train|compare|cheapest|sabse)\b") and \
+            not any(has(t, r"\b" + re.escape(k) + r"\b") for k in STOCKS):
+        prod = strip_words(drop_budget(t), ["price", "prices", "of", "the", "a", "an", "on", "in", "at", "flipkart", "amazon",
+                                            "kitne", "kitna", "kitni", "ka", "ki", "ke", "hai", "kya", "daam", "dam", "keemat",
+                                            "kimat", "cost", "rate", "what", "whats", "what's", "is", "check", "tell", "me",
+                                            "batao", "bataiye", "dikhao", "current", "today", "aaj", "abhi", "par", "pe", "for",
+                                            "how", "much", "does", "it", "online"])
+        if prod:
+            return {"intent": "prices", "product": prod}
 
     # ---- tickets: train / bus / flight / movie (ask what kind, then the route) ----
     if has(t, r"\b(ticket|tickets|booking)\b") or (has(t, r"\b(book|bukk)\b") and
@@ -649,7 +1024,7 @@ def rule_parse(text):
                                "play", "search", "for", "bajao", "chalao", "laga", "lagao", "do", "kholo", "khol", "pe",
                                "par", "me", "mein", "start", "launch", "go", "to", "some", "a", "the", "gaana", "gana",
                                "song", "songs", "karo", "music", "app", "se", "suno", "sunao"])
-        return {"intent": "music", "app": app_, "query": song}
+        return {"intent": "music", "app": app_, "query": song_query(song)}
 
     # youtube / music
     if has(t, r"\b(youtube|yt)\b") or has(t, r"^(play|laga)\b") or has(t, r"\b(bajao|chalao|lagao)\b") or has(t, r"\b(song|songs|gaana|gana|music|video|bhajan)\b"):
@@ -658,7 +1033,7 @@ def rule_parse(text):
                                 "start", "launch", "go", "to", "some", "a", "gaana", "gana", "song", "karo", "video", "music"])
         if not query and not has(t, r"\b(open|kholo|khol|youtube|yt)\b"):
             return clarify("play")
-        return {"intent": "youtube", "query": query}
+        return {"intent": "youtube", "query": song_query(query)}
 
     # ---- Instagram DM ----
     if has(t, r"\b(instagram|insta|ig)\b") and has(t, r"\b(message|msg|dm|bhejo|chat|text|send|baat)\b"):
@@ -786,6 +1161,13 @@ def execute(p, raw_text, lang=None):
     if i == "youtube":
         query = (p.get("query") or "").strip()
         url = f"https://www.youtube.com/results?search_query={q(query)}" if query else "https://www.youtube.com"
+        if query:
+            try:
+                vid = pool.submit(youtube_video, query, has(query, LATEST)).result(timeout=6)
+            except Exception:
+                vid = None
+            if vid:   # open the video itself -> it starts playing
+                url = f"https://www.youtube.com/watch?v={vid}"
         return out(i, T(f"Playing {query} on YouTube", "यूट्यूब पर चला रही हूं") if query else T("Opening YouTube", "यूट्यूब खोल रही हूं"), url)
 
     if i == "stock":
@@ -798,6 +1180,15 @@ def execute(p, raw_text, lang=None):
             print("stock fetch failed:", tick, e)
             return out(i, T(f"Here's the live {name} price", f"{name} का भाव दिखा रही हूं"),
                        f"https://www.google.com/search?q={q(name + (' price' if '-' in tick or '^' in tick else ' share price'))}")
+
+    if i == "scam_check":
+        return scam_check(p.get("text") or raw_text, hi)
+
+    if i == "upi":
+        return upi_confirm(p["u"], hi)
+
+    if i == "prices":
+        return price_card(p["product"], hi)
 
     if i == "search":
         query = p.get("query") or raw_text
@@ -865,6 +1256,15 @@ def execute(p, raw_text, lang=None):
         app_, song = p.get("app", "spotify"), (p.get("query") or "").strip()
         names = {"spotify": "Spotify", "saavn": "JioSaavn", "ytmusic": "YouTube Music"}
         name = names.get(app_, "Spotify")
+        if app_ == "spotify" and song:
+            try:
+                tr = pool.submit(spotify_track, song).result(timeout=7)
+            except Exception:
+                tr = None
+            if tr:
+                label = tr[1] or song
+                return out(i, T(f"Playing {label} on Spotify", f"स्पॉटिफाई पर {label} चला रही हूं"),
+                           f"https://open.spotify.com/track/{tr[0]}", data={"card": "song", "title": label, "app": "Spotify"})
         if app_ == "spotify":
             url = f"https://open.spotify.com/search/{q(song)}" if song else "https://open.spotify.com"
         elif app_ == "saavn":
@@ -1092,9 +1492,38 @@ def handle(cmd: Command):
         res = execute(p, text, cmd.lang)
         res["heard"] = text
         return res
+    if cmd.pending and cmd.pending.startswith("__upi|"):
+        _, amt, payee, vpa, app_, _ = cmd.pending.split("|", 5)
+        amt = float(amt)
+        amt = int(amt) if amt == int(amt) else amt
+        hi = cmd.lang == "hi"
+        ans = norm(text)
+        if has(ans, r"\b(haan|han|ha|haa|yes|yeah|yup|sahi|theek|thik|ok|okay|ji|confirm|bhejo|kar do)\b") or re.search(r"हाँ|हां|हा\b|जी|सही|ठीक", text):
+            return upi_go(amt, payee, vpa or None, app_, hi)
+        new_amt = parse_amount(ans) if re.search(r"\d", ans) else None
+        if new_amt and new_amt != amt:   # "nahi, 50 rupaye" -> confirm the corrected amount
+            return upi_confirm({"amount": new_amt, "payee": payee or None, "vpa": vpa or None, "app": app_}, hi)
+        if has(ans, r"\b(nahi|nahin|na|no|nope|galat|cancel|ruko|mat)\b") or re.search(r"नहीं|ना\b|गलत|मत|रुको", text):
+            return out("chat", "ठीक है, पेमेंट रोक दिया। कोई पैसा नहीं गया।" if hi else "Okay, payment stopped. No money was sent.",
+                       data={"card": "upi_stop"})
+        u = parse_upi(text)   # user corrected the amount: "nahi, 50 rupaye"
+        if u:
+            u["payee"] = u.get("payee") or payee or None
+            u["vpa"] = u.get("vpa") or vpa or None
+            return upi_confirm(u, hi)
+        return upi_confirm({"amount": amt, "payee": payee or None, "vpa": vpa or None, "app": app_}, hi)
     if cmd.pending and "{}" in cmd.pending and not has(norm(text), r"^(cancel|stop|ruko)$"):
         text = re.sub(r"\s+", " ", cmd.pending.replace("{}", text)).strip()
     p = rule_parse(text)
+    # a question -> answer it right here inside Vaani (no jumping to Google)
+    if (p is None or (p.get("intent") == "search" and not has(norm(text), r"\b(google|search|dhundo|khojo)\b"))) \
+            and groq_key() and re.search(QUESTION, norm(text) + " " + text.lower()):
+        try:
+            res = inline_answer(text, cmd.lang == "hi" if cmd.lang in ("hi", "en") else bool(re.search(r"[\u0900-\u097F]", text)))
+            res.update(source="answer", heard=text)
+            return res
+        except Exception as e:
+            print("inline answer failed:", e)
     if p is not None and cmd.lang:
         p["_lang"] = cmd.lang
     source = "rules"
@@ -1108,6 +1537,33 @@ def handle(cmd: Command):
     res["heard"] = text
     print(f"[{res['source']}] {text!r} -> {res['intent']} | {res['speak']} | {res['url']}")
     return res
+
+
+class ScamReq(BaseModel):
+    text: str
+    lang: str | None = None
+    contacts: dict[str, str] | None = None
+
+
+@app.post("/scam")
+def scam(r: ScamReq):
+    REQ_CONTACTS.set({k.lower().strip(): norm_number(v) for k, v in (r.contacts or {}).items() if k})
+    hi = (r.lang == "hi") if r.lang in ("hi", "en") else bool(re.search(r"[\u0900-\u097F]", r.text or ""))
+    try:
+        return scam_check(r.text, hi)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return {"intent": "error", "speak": "अभी जांच नहीं हो पाई। कोई लिंक मत दबाइए।" if hi else
+                "I couldn't check it right now. Please don't click any link.", "action": "none", "url": None, "data": None}
+
+
+@app.get("/share")
+def share(title: str = "", text: str = "", url: str = ""):
+    """Android 'Share -> Vaani' on any SMS / WhatsApp message lands here and gets checked for fraud."""
+    from fastapi.responses import RedirectResponse
+    msg = " ".join(x for x in [title, text, url] if x).strip()
+    return RedirectResponse("/?scan=" + q(msg[:1500]), status_code=303)
 
 
 # ---------------- AI assistant (Ask mode) ----------------
@@ -1218,7 +1674,9 @@ MANIFEST = {
     "description": "Voice assistant for everyone. Just speak in Hindi or English.", "lang": "hi",
     "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
               {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}],
+    "share_target": {"action": "/share", "method": "GET", "params": {"title": "title", "text": "text", "url": "url"}},
     "shortcuts": [
+        {"name": "क्या यह सही है?", "short_name": "Scam check", "url": "/?guard=1", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
         {"name": "AI से पूछिए", "short_name": "Ask AI", "url": "/?mode=ask", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
         {"name": "बोलिए", "short_name": "Speak", "url": "/?src=shortcut", "icons": [{"src": "/icon-192.png", "sizes": "192x192"}]},
     ],
@@ -1314,19 +1772,80 @@ body.ask .halo{background:radial-gradient(circle,#6366F133,transparent 70%)}
 .eq i{width:5px;border-radius:4px;background:var(--b);animation:w .8s ease-in-out infinite}
 .eq i:nth-child(2){animation-delay:.12s}.eq i:nth-child(3){animation-delay:.24s}.eq i:nth-child(4){animation-delay:.36s}
 #line.answer{font-family:Mukta,system-ui,sans-serif;font-size:25px;line-height:1.45;text-align:left;max-height:46vh;overflow:auto}
+
+/* ---------- results panel + Guardian ---------- */
+.stage{min-height:0}
+#feed{width:100%;max-width:520px;display:none;flex-direction:column;gap:12px;max-height:38dvh;overflow-y:auto;padding:4px 2px 10px;
+ margin-bottom:8px;-webkit-overflow-scrolling:touch;scrollbar-width:none}
+#feed::-webkit-scrollbar{display:none}
+body.hasfeed #feed{display:flex}
+body.hasfeed .micwrap{width:118px;height:118px}body.hasfeed #mic{width:104px;height:104px}body.hasfeed #mic svg{width:40px;height:40px}
+body.hasfeed #line{font-size:28px}body.hasfeed #line.status{font-size:24px}body.hasfeed #said{font-size:17px;min-height:22px}
+body.hasfeed .stage{gap:6px;flex:0 0 auto;margin:18px 0 10px}body.hasfeed #feed{flex:1 1 auto;max-height:none;min-height:0}
+.card{background:#fff;border:1px solid #EDE4D6;border-radius:22px;padding:16px 18px;text-align:left;box-shadow:0 4px 16px #0000000a;
+ animation:fade .45s ease;font-size:19px;line-height:1.4}
+.card h3{margin:0 0 6px;font-size:23px;line-height:1.25}
+.card .q{color:var(--muted);font-size:16px;margin-bottom:4px}
+.card .msg{font-size:15px;color:#57534E;background:#00000008;border-radius:12px;padding:8px 10px;margin:8px 0;
+ display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;max-height:calc(4.2em + 16px)}
+.card ul{margin:6px 0 0;padding:0;list-style:none}.card li{margin:4px 0}
+.card .btns{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.card .btns a,.card .btns button{border:0;border-radius:999px;padding:12px 18px;font:inherit;font-size:18px;text-decoration:none;
+ background:var(--ink);color:#fff;display:inline-flex;align-items:center;gap:6px}
+.card .btns .ghost{background:#fff;color:var(--ink);border:1px solid #E5DCCD}
+.card .btns .wa{background:#16A34A}.card .btns .red{background:#DC2626}
+.card.danger{background:#FEF2F2;border:2px solid #DC2626}.card.danger h3{color:#B91C1C}
+.card.caution{background:#FFFBEB;border:2px solid #F59E0B}.card.caution h3{color:#B45309}
+.card.safe{background:#F0FDF4;border:2px solid #22C55E}.card.safe h3{color:#15803D}
+.badge{display:inline-block;font-size:13px;font-weight:600;letter-spacing:1px;border-radius:999px;padding:3px 10px;margin-bottom:8px;color:#fff}
+.danger .badge{background:#DC2626}.caution .badge{background:#F59E0B}.safe .badge{background:#22C55E}
+.card.upi{border:2px solid var(--c);background:#EEF2FF}
+.upi .amt{font-size:58px;font-weight:600;letter-spacing:-1px;line-height:1.05;color:var(--c)}
+.upi .to{font-size:22px;margin:4px 0}.upi .note{font-size:16px;color:#4B5563}
+.upi .btns .yes{background:#16A34A;font-size:21px;padding:14px 24px}.upi .btns .no{background:#fff;color:#B91C1C;border:2px solid #FCA5A5;font-size:21px;padding:14px 24px}
+.card.ok{background:#F0FDF4;border-color:#86EFAC}.card.stop{background:#F5F5F4}
+.row{display:flex;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid #F1EBE1;color:inherit;text-decoration:none;font-size:17px}
+.row b{white-space:nowrap;font-size:19px}.row:last-of-type{border-bottom:0}
+.tapsay{font-size:13px;color:var(--muted);margin-top:8px}
+#guard{border:1px solid #FECACA;background:#FEF2F2;color:#B91C1C;font:inherit;font-size:15px;padding:7px 13px;border-radius:999px;margin-left:10px}
+.left{display:flex;align-items:center}
+#sheet{position:fixed;inset:0;background:#1C191766;display:none;align-items:flex-end;justify-content:center;z-index:20}
+#sheet.on{display:flex}
+#sheet .in{background:var(--bg);width:100%;max-width:560px;border-radius:26px 26px 0 0;padding:20px 20px calc(24px + env(safe-area-inset-bottom));
+ max-height:88dvh;overflow-y:auto;animation:up .3s ease}
+@keyframes up{from{transform:translateY(40px);opacity:0}}
+#sheet h2{margin:0 0 4px;font-size:24px}#sheet p{margin:0 0 12px;color:var(--muted);font-size:16px}
+#sheet .big{width:100%;border:0;border-radius:18px;padding:16px;font:inherit;font-size:20px;margin:6px 0;background:var(--ink);color:#fff;text-align:left}
+#sheet textarea{width:100%;min-height:84px;border:1px solid #E5DCCD;border-radius:16px;padding:12px;font:inherit;font-size:17px;background:#fff;resize:vertical}
+#sheet .demo{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+#sheet .demo button{border:1px solid #E5DCCD;background:#fff;border-radius:16px;padding:12px;font:inherit;font-size:16px;text-align:left;line-height:1.25}
+#sheet .lbl{font-size:13px;font-weight:600;letter-spacing:2px;color:var(--muted);margin:16px 0 4px;text-transform:uppercase}
+#sheet .x{float:right;border:0;background:none;font-size:26px;color:var(--muted)}
 </style></head><body>
 <button id="install"></button><input type="file" id="file" accept="application/pdf,.pdf" hidden>
-<header><div class="brand">Vaani</div><div class="right"><button id="lang"></button><button id="mode"></button></div></header>
+<header><div class="left"><div class="brand">Vaani</div><button id="guard"></button></div><div class="right"><button id="lang"></button><button id="mode"></button></div></header>
 <section class="stage">
  <div id="said"></div>
  <div id="line"></div>
  <div id="price"></div>
  <a id="go"></a><button id="pick"></button><div id="opts"></div>
 </section>
+<div id="feed"></div>
 <div class="micwrap"><div class="halo"></div><div class="ring"></div><div class="ring"></div>
  <button id="mic" aria-label="speak"><svg viewBox="0 0 24 24"><path d="M12 15a3.5 3.5 0 0 0 3.5-3.5v-6a3.5 3.5 0 1 0-7 0v6A3.5 3.5 0 0 0 12 15Zm6-3.5a1 1 0 1 0-2 0 4 4 0 0 1-8 0 1 1 0 1 0-2 0 6 6 0 0 0 5 5.9V20H8.5a1 1 0 1 0 0 2h7a1 1 0 1 0 0-2H13v-2.6a6 6 0 0 0 5-5.9Z"/></svg>
  <div class="wave"><span></span><span></span><span></span><span></span><span></span></div></button></div>
 <div id="hint"></div>
+<div id="sheet"><div class="in">
+ <button class="x" id="sx">✕</button>
+ <h2 id="s_t"></h2><p id="s_p"></p>
+ <button class="big" id="s_clip"></button>
+ <button class="big" id="s_voice" style="background:var(--b)"></button>
+ <div class="lbl" id="s_pl"></div>
+ <textarea id="s_txt"></textarea>
+ <button class="big" id="s_chk" style="background:#16A34A;text-align:center"></button>
+ <div class="lbl" id="s_dl"></div>
+ <div class="demo" id="s_demo"></div>
+</div></div>
 <script>
 const T={hi:{lang:"hi-IN",sw:"<b>हि</b> · EN",g:["सुप्रभात","नमस्ते","शुभ संध्या"],q:"बोलिए, क्या करना है?",
   idle:"बटन दबाइए और बोलिए",listen:"सुन रही हूं…",think:"एक पल…",err:"आवाज़ नहीं आई। फिर से दबाइए।",net:"इंटरनेट में दिक्कत है। फिर कोशिश कीजिए।",open:"खोलिए",chrome:"कृपया Chrome में खोलिए",
@@ -1342,7 +1861,7 @@ function show(said,line,opts){opts=opts||{};$("said").textContent=said||"";const
  const p=$("price");if(opts.price){p.innerHTML="";p.append(opts.price);const s=document.createElement("small");s.textContent=opts.cur;p.append(s);p.style.display="block";p.className="fade"}else p.style.display="none";
  const g=$("go");if(opts.url){g.href=opts.url;g.textContent=(opts.label||T[L].open)+" →";g.style.display="inline-block";g.className="fade"}else g.style.display="none";
  const pk=$("pick");if(opts.pick){pk.textContent=L==="hi"?"📄 PDF चुनिए":"📄 Choose PDF";pk.style.display="inline-block";pk.className="fade"}else pk.style.display="none"}
-function greet(){const h=new Date().getHours(),t=T[L];$("lang").innerHTML=t.sw;
+function greet(){const h=new Date().getHours(),t=T[L];$("lang").innerHTML=t.sw;$("guard").textContent=L==="hi"?"🛡️ सही है?":"🛡️ Scam check";
  if(MODE==="ask"){show(t.askq,t.askg);$("hint").textContent=t.askh;$("mode").textContent=t.back}
  else{show(t.q,t.g[h<12?0:h<17?1:2]);$("hint").textContent=t.idle;$("mode").textContent=t.ask}}
 function status(kind){const l=$("line");l.className="status fade";
@@ -1352,7 +1871,7 @@ function status(kind){const l=$("line");l.className="status fade";
 function say(t,done){let f=false;const fin=()=>{if(!f){f=true;done&&done()}};
  try{speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang=/[ऀ-ॿ]/.test(t)?"hi-IN":"en-IN";u.rate=.85;u.onend=fin;speechSynthesis.speak(u)}catch(e){}
  setTimeout(fin,Math.min(25000,1500+t.length*80))}
-async function send(text){if(busy)return;busy=true;B.classList.add("thinking");show(text,T[L].think);$("hint").textContent="";
+async function send(text){if(GUARD_NEXT&&MODE!=="ask"){GUARD_NEXT=false;return scanText(text)}if(busy)return;busy=true;B.classList.add("thinking");show(text,T[L].think);$("hint").textContent="";
  try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),MODE==="ask"?20000:12000);
   const pend=PENDING;PENDING=null;hideOpts();
   const ep=MODE==="ask"?"/ask":"/command",payload=MODE==="ask"?{text,history:HIST}:{text,pending:pend,lang:L,contacts:BOOK};
@@ -1363,9 +1882,11 @@ async function send(text){if(busy)return;busy=true;B.classList.add("thinking");s
   if(d.data&&d.data.copy){try{navigator.clipboard.writeText(d.data.copy)}catch(e){}}
   if(d.data&&d.data.save_contact){const c=d.data.save_contact;BOOK[c.name]=c.number;LS.set("vaani_contacts",BOOK)}
   if(d.action==="listen"){const q=d.data||{};PENDING=q.pending||null;show(text,"");
-   const l=$("line");l.textContent=d.speak;l.className="question fade";showOpts(q.options||[]);
+   const l=$("line");l.textContent=d.speak;l.className="question fade";if(q.card){addCard(d);l.textContent=""}showOpts(q.card==="upi"?[]:(q.options||[]));
    $("hint").textContent=L==="hi"?"बोलिए, या कोई बटन दबाइए":"Speak, or tap an answer";
    busy=false;say(d.speak,()=>{if(PENDING&&!rec)setTimeout(()=>{try{startListen(false)}catch(e){}},250)});return}
+  if(d.data&&d.data.card)addCard(d);
+  else if(MODE==="ask"&&d.speak)addCard({speak:d.speak,data:{card:"answer",question:text,answer:d.speak}});
   if(d.action==="pick_file"){show(text,"",{pick:true});status("speak");say(d.speak,()=>{$("line").textContent=""});$("hint").textContent=T[L].idle;busy=false;return}
   show(text,"",{price:price,cur:d.data&&d.data.currency==="INR"?"₹":(d.data&&d.data.currency)||""});status("speak");
   if(MODE==="ask"){HIST.push({role:"user",content:text},{role:"assistant",content:d.speak});HIST=HIST.slice(-6);$("hint").textContent=T[L].askq}
@@ -1376,6 +1897,68 @@ async function send(text){if(busy)return;busy=true;B.classList.add("thinking");s
  }catch(e){B.classList.remove("thinking");show(text,"");status("speak");say(T[L].net,()=>status("done"));
   $("hint").textContent=(e.name==="AbortError"?"Timeout: server took too long":String(e.message||e)).slice(0,80)}
  busy=false}
+
+// ---------- results panel (answers, prices, scam alerts, UPI check) ----------
+const IS_ANDROID=/Android/i.test(navigator.userAgent);
+function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;if(txt!=null)e.textContent=txt;return e}
+function link(cls,txt,url,appUrl){const a=el("a",cls,txt);a.href=(IS_ANDROID&&appUrl)?appUrl:url;if(!/^(intent|tel|upi):/.test(a.href))a.target="_blank";a.rel="noopener";return a}
+function stopVoice(){if(rec){try{rec.abort()}catch(e){}rec=null;B.classList.remove("listening")}speechSynthesis.cancel()}
+function addCard(d){const x=d.data||{},hi=L==="hi",c=el("div","card");
+ if(x.card==="scam"){c.classList.add(x.level);
+  c.append(el("div","badge",{danger:hi?"⚠ धोखा · FRAUD":"⚠ FRAUD",caution:hi?"⚠ सावधान":"⚠ SUSPICIOUS",safe:hi?"✓ सुरक्षित":"✓ LOOKS SAFE"}[x.level]),el("h3","",x.title));
+  if(x.message)c.append(el("div","msg","“"+x.message+"”"));
+  const u=el("ul");(x.reasons||[]).forEach(r=>u.append(el("li","","• "+r)));(x.advice||[]).forEach(r=>u.append(el("li","","✓ "+r)));c.append(u);
+  const b=el("div","btns");if(x.level!=="safe")b.append(link("wa","💬 "+x.alert_label,x.alert_url,x.alert_app_url));
+  if(x.level==="danger")b.append(link("red",hi?"📞 1930 साइबर हेल्पलाइन":"📞 1930 Cyber helpline","tel:1930"));c.append(b)}
+ else if(x.card==="upi"){c.classList.add("upi");
+  c.append(el("div","q",hi?"रुकिए, एक बार देख लीजिए":"Wait, check once"),el("div","amt","₹"+x.amount),
+   el("div","to","→ "+x.payee),el("div","note",(hi?`${x.digits} अंक · ₹${x.tenx} नहीं · ${x.app}`:`${x.digits} digits · not ₹${x.tenx} · ${x.app}`)+(x.big?(hi?" · बड़ी रकम!":" · big amount!"):"")));
+  const b=el("div","btns"),y=el("button","yes",hi?"✓ हाँ, सही है":"✓ Yes, correct"),n=el("button","no",hi?"✕ नहीं":"✕ No");
+  y.onclick=()=>{stopVoice();b.remove();send(hi?"हाँ":"yes")};n.onclick=()=>{stopVoice();b.remove();send(hi?"नहीं":"no")};b.append(y,n);c.append(b)}
+ else if(x.card==="upi_ok"){c.classList.add("ok");c.append(el("h3","",(hi?"✓ पुष्टि हुई: ₹":"✓ Confirmed: ₹")+x.amount+(x.payee?" → "+x.payee:"")),
+  el("div","note",hi?`${x.app} में PIN सिर्फ आप खुद डालें। Vaani कभी पैसे नहीं भेजती।`:`Enter the PIN yourself in ${x.app}. Vaani never sends money.`))}
+ else if(x.card==="upi_stop"){c.classList.add("stop");c.append(el("h3","",hi?"✕ पेमेंट रोका गया":"✕ Payment stopped"),el("div","note",hi?"कोई पैसा नहीं गया।":"No money was sent."))}
+ else if(x.card==="answer"){if(x.question)c.append(el("div","q",x.question));c.append(el("div","",x.answer));
+  if(x.more_url){const b=el("div","btns");b.append(link("ghost",x.more_label||"Google",x.more_url));c.append(b)}}
+ else if(x.card==="prices"){c.append(el("div","q",hi?"दाम · Flipkart":"Prices · Flipkart"),el("h3","",x.product));
+  if((x.items||[]).length)x.items.forEach(it=>{const r=link("row","",it.url);r.append(el("span","",it.title),el("b","",it.price));c.append(r)});
+  else c.append(el("div","note",hi?"अभी दाम नहीं आ पाए, नीचे से देखिए।":"Couldn't load prices now, open below."));
+  const b=el("div","btns");b.append(link("",x.label,x.open_url,x.open_app_url),link("ghost",x.compare_label,x.compare_url));c.append(b)}
+ else if(x.card==="song"){c.append(el("h3","","🎵 "+x.title),el("div","note",x.app))}
+ else return;
+ if(d.speak){c.append(el("div","tapsay",hi?"🔊 दोबारा सुनने के लिए दबाइए":"🔊 Tap to hear again"));
+  c.onclick=e=>{if(e.target.closest("a,button"))return;say(d.speak)}}
+ const f=$("feed");f.prepend(c);while(f.children.length>6)f.lastChild.remove();B.classList.add("hasfeed");f.scrollTop=0}
+
+// ---------- Guardian: "क्या यह सही है?" ----------
+let GUARD_NEXT=false;
+async function scanText(text){text=(text||"").trim();if(!text||busy)return;busy=true;closeSheet();stopVoice();
+ B.classList.add("thinking");show("🛡️ "+(text.length>60?text.slice(0,60)+"…":text),L==="hi"?"जांच रही हूं…":"Checking…");$("hint").textContent="";
+ try{const ctl=new AbortController(),to=setTimeout(()=>ctl.abort(),15000);
+  const r=await fetch("/scam",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,lang:L,contacts:BOOK}),signal:ctl.signal});clearTimeout(to);
+  if(!r.ok)throw new Error("Server "+r.status);const d=await r.json();B.classList.remove("thinking");
+  addCard(d);show("","");status("speak");say(d.speak,()=>status("done"))}
+ catch(e){B.classList.remove("thinking");show("",L==="hi"?"जांच नहीं हो पाई। कोई लिंक मत दबाइए।":"Couldn't check. Don't click any link.")}
+ $("hint").textContent=T[L].idle;busy=false}
+const DEMO=[
+ ["⚡ बिजली कटने का SMS","⚡ Electricity cut SMS","scan","Dear Consumer, your electricity power will be disconnected tonight at 9:30 PM because your previous month bill was not updated. Please contact our electricity officer 9876543210 immediately. Update now: http://bit.ly/mseb-bill-upd"],
+ ["👮 डिजिटल अरेस्ट कॉल","👮 Digital arrest call","scan","This is CBI officer Rajesh. A parcel in your name with drugs was caught at Mumbai customs. You are under digital arrest. Do not tell your family. Transfer Rs 50,000 for verification now."],
+ ["🎁 KBC लॉटरी","🎁 KBC lottery","scan","Congratulations! You have won Rs 25,00,000 in KBC Lucky Draw. To claim your prize pay Rs 4,999 processing fee and share the OTP sent to your mobile. WhatsApp 7012345678"],
+ ["✅ असली बैंक SMS","✅ Real bank SMS","scan","Dear Customer, Rs 1,250 debited from A/c XX4321 on 01-12-26 for electricity bill payment via UPI. -SBI"],
+ ["💸 UPI: रमेश मेडिकल ₹500","💸 UPI: Ramesh Medical ₹500","cmd",{hi:"रमेश मेडिकल को 500 रुपये भेजने हैं",en:"Send 500 rupees to Ramesh Medical"}],
+ ["🗣️ “लिंक दबाऊं क्या?”","🗣️ “Should I click the link?”","cmd",{hi:"अरे वो बिजली कटने का मैसेज आया है, लिंक दबाऊं क्या?",en:"I got a message that my electricity will be cut, should I click the link?"}]];
+function openSheet(){const hi=L==="hi";
+ $("s_t").textContent=hi?"🛡️ क्या यह सही है?":"🛡️ Is this real?";
+ $("s_p").textContent=hi?"कोई अजीब मैसेज, कॉल या पेमेंट? Vaani जांच कर बताएगी।":"Strange message, call or payment? Vaani will check it.";
+ $("s_clip").textContent=hi?"📋 कॉपी किया हुआ मैसेज जांचें":"📋 Check the message I copied";
+ $("s_voice").textContent=hi?"🎤 बोलकर बताइए क्या हुआ":"🎤 Tell me by voice";
+ $("s_pl").textContent=hi?"या मैसेज यहां चिपकाएं":"Or paste the message here";
+ $("s_txt").placeholder=hi?"मैसेज यहां…":"Message here…";$("s_chk").textContent=hi?"🛡️ जांचें":"🛡️ Check";
+ $("s_dl").textContent=hi?"डेमो · एक क्लिक में आज़माएं":"Demo scenarios · one tap";
+ const box=$("s_demo");box.innerHTML="";DEMO.forEach(([h,e,kind,val])=>{const b=el("button","",hi?h:e);
+  b.onclick=()=>{closeSheet();if(kind==="scan")scanText(val);else send(val[L])};box.append(b)});
+ $("sheet").classList.add("on")}
+function closeSheet(){$("sheet").classList.remove("on")}
 function hideOpts(){const o=$("opts");o.innerHTML="";o.style.display="none"}
 function showOpts(list){const o=$("opts");o.innerHTML="";list.forEach(x=>{const b=document.createElement("button");b.textContent=x;
  b.onclick=()=>{if(rec){try{rec.abort()}catch(e){}rec=null;B.classList.remove("listening")}speechSynthesis.cancel();send(x)};o.appendChild(b)});
@@ -1440,7 +2023,17 @@ window.addEventListener("appinstalled",()=>{$("install").style.display="none"});
 if("serviceWorker" in navigator){navigator.serviceWorker.register("/sw.js").catch(()=>{})}
 $("mode").onclick=()=>{if(busy)return;MODE=MODE==="ask"?"do":"ask";B.classList.toggle("ask",MODE==="ask");HIST=[];speechSynthesis.cancel();greet()};
 if(new URLSearchParams(location.search).get("mode")==="ask"){MODE="ask";B.classList.add("ask")}
+$("guard").onclick=()=>{if(!busy)openSheet()};$("sx").onclick=closeSheet;
+$("sheet").onclick=e=>{if(e.target.id==="sheet")closeSheet()};
+$("s_chk").onclick=()=>{const t=$("s_txt").value;if(t.trim()){$("s_txt").value="";scanText(t)}};
+$("s_voice").onclick=()=>{closeSheet();GUARD_NEXT=true;startListen(false);setTimeout(()=>{$("hint").textContent=L==="hi"?"मैसेज पढ़कर सुनाइए या बताइए क्या हुआ":"Read the message aloud or tell me what happened"},400)};
+$("s_clip").onclick=async()=>{try{const t=await navigator.clipboard.readText();if(t&&t.trim())scanText(t);
+  else{closeSheet();show("",L==="hi"?"पहले मैसेज को दबाकर रखें और कॉपी करें":"First long-press the message and copy it")}}
+ catch(e){$("s_txt").focus();$("s_p").textContent=L==="hi"?"कॉपी नहीं पढ़ पाई — मैसेज नीचे चिपकाइए":"Couldn't read the clipboard, paste it below"}};
 greet();
+{const P=new URLSearchParams(location.search);if(P.get("scan"))setTimeout(()=>scanText(P.get("scan")),300);
+ else if(P.get("guard"))openSheet();
+ if(P.get("scan")||P.get("guard"))history.replaceState(null,"","/")}
 </script></body></html>
 """
 
