@@ -171,8 +171,18 @@ APPS = {
     "x": "https://x.com", "threads": "https://www.threads.net", "pinterest": "https://www.pinterest.com",
 }
 
+# Netflix show pages. Netflix has no public API, so to add a show: open it on netflix.com
+# and copy the number from the address bar (netflix.com/title/<number>).
+NETFLIX_TITLES = {
+    "stranger things": "80057281", "स्ट्रेंजर थिंग्स": "80057281", "स्ट्रेंजर थिंग": "80057281",
+}
+
 # Android package for each website -> Vaani opens the real installed app (falls back to the website)
 PACKAGES = {
+    "photos.google.com": "com.google.android.apps.photos",
+    "zeptonow.com": "com.zeptoconsumerapp", "bigbasket.com": "com.bigbasket.mobileapp",
+    "zee5.com": "com.graymatrix.did", "sonyliv.com": "com.sonyliv",
+    "jiosaavn.com": "com.jio.media.jiobeats", "music.youtube.com": "com.google.android.apps.youtube.music",
     "youtube.com": "com.google.android.youtube", "instagram.com": "com.instagram.android",
     "facebook.com": "com.facebook.katana", "wa.me": "com.whatsapp", "swiggy.com": "in.swiggy.android",
     "zomato.com": "com.application.zomato", "blinkit.com": "com.grofers.customerapp",
@@ -238,6 +248,12 @@ HINDI = {
 }
 # English words that Chrome (Hindi mode) writes in Devanagari
 HINDI.update({
+    "कोई": "koi", "अच्छी": "achhi", "अच्छा सा": "achha",
+    "नेटफ्लिक्स": "netflix", "प्राइम": "prime", "हॉटस्टार": "hotstar", "ज़ी5": "zee5", "जी5": "zee5", "सोनी लिव": "sonyliv",
+    "स्विगी": "swiggy", "ज़ेप्टो": "zepto", "जेप्टो": "zepto", "इंस्टामार्ट": "instamart", "बिगबास्केट": "bigbasket",
+    "दिखाओ": "dikhao", "देखना": "dekhna", "दूध": "doodh", "आटा": "atta", "सब्ज़ी": "sabzi", "सब्जी": "sabzi",
+    "जियोसावन": "jiosaavn", "जियो सावन": "jiosaavn", "सावन": "saavn", "यूट्यूब म्यूजिक": "youtube music",
+    "सुनाओ": "sunao", "सुनो": "suno",
     "ओपन": "open", "प्ले": "play", "सॉन्ग": "song", "सोंग": "song", "सॉन्ग्स": "songs", "म्यूजिक": "music",
     "म्यूज़िक": "music", "सर्च": "search", "वेदर": "weather", "वैदर": "weather", "टेंपरेचर": "temperature",
     "टेम्परेचर": "temperature", "टाइम": "time", "डेट": "date", "प्राइस": "price", "स्टॉक": "stock",
@@ -246,6 +262,7 @@ HINDI.update({
     "बाय": "buy", "शॉपिंग": "shopping", "चीप": "cheap", "चीपेस्ट": "cheapest", "बेस्ट": "best", "रूम": "room",
     "फूड": "food", "न्यूज": "news", "हेडलाइंस": "headlines", "ट्रांसलेट": "translate", "व्हाट्सप्प": "whatsapp",
     "वॉट्सएप": "whatsapp", "वॉट्सऐप": "whatsapp", "व्हाट्सअप": "whatsapp", "स्पॉटिफाई": "spotify",
+    "कोई": "koi", "अच्छी": "achhi", "अच्छा सा": "achha",
     "नेटफ्लिक्स": "netflix", "अंडर": "under", "नियर": "near", "मी": "me", "ऑन": "on", "टू": "to", "इन": "in",
     "एंड": "and", "फ्रॉम": "from", "कंपेयर": "compare", "नंबर": "number", "प्लीज": "please", "प्लीज़": "please",
     "टुडे": "today", "व्हाट": "what", "व्हाट्स": "whats", "इज": "is", "द": "the", "ए": "a", "फॉर": "for",
@@ -258,6 +275,10 @@ HINDI.update({
     "समराइज": "summarize", "समराइज़": "summarize", "डीएम": "dm", "रिपोर्ट": "report", "बिल": "bill",
     "चैटजीपीटी": "chatgpt", "चैट जीपीटी": "chatgpt", "चैट जी पी टी": "chatgpt", "जेमिनी": "gemini",
     "पर्प्लेक्सिटी": "perplexity", "क्लॉड": "claude", "पूछो": "pucho", "लिखो": "likho", "बनाओ": "banao", "और": "aur",
+    "गैलरी": "gallery", "गैलेरी": "gallery", "फोटो": "photo", "फ़ोटो": "photo", "फोटोज": "photos", "तस्वीरें": "tasveeren",
+    "तस्वीर": "tasveer", "मेरी": "meri", "मेरे": "mere", "दिखाओ": "dikhao", "देखनी": "dekhni",
+    "ले चलो": "le chalo", "ले चल": "le chal", "पहुंचना": "pahunchna", "पहुँचना": "pahunchna", "पैदल": "paidal",
+    "जाना": "jana", "कहां है": "kahan hai", "पास में": "paas", "आसपास": "nearby", "मेरे पास": "near me",
     "दवाई": "dawai", "दवाइयां": "dawai", "दवा": "dawa", "कुछ": "kuch", "बस": "bus", "फिल्म": "movie", "सिनेमा": "cinema", "राशन": "grocery", "सामान": "saman", "किसी को": "kisi ko",
     "रहने दो": "cancel", "छोड़ो": "cancel", "कैंसल": "cancel",
     "के लिए": "liye", "लिए": "liye", "शो": "show", "फाइंड": "find", "प्ले स्टोर": "play store", "कैमरा": "camera", "मूवी": "movie",
@@ -327,7 +348,7 @@ CLARIFY = {
               [("Food", "खाना"), ("Groceries", "राशन"), ("Medicine", "दवाई")], "order {}"),
     "play": ("Which song or video should I play?", "कौन सा गाना या वीडियो चलाऊं?",
              [("Bhajan", "भजन"), ("Old songs", "पुराने गाने"), ("News", "समाचार")], "play {} on youtube"),
-    "maps": ("Where do you want to go?", "कहां जाना है?", [], "directions to {}"),
+    "maps": ("Where do you want to go?", "कहां जाना है?", [], "navigate to {}"),
     "cab": ("Where should the cab take you?", "कैब से कहां जाना है?", [], "book a cab to {}"),
     "hotel": ("In which city do you need a hotel?", "किस शहर में होटल चाहिए?", [], "hotel in {}"),
     "stock": ("Which company's share price?", "किस कंपनी का भाव बताऊं?",
@@ -383,12 +404,34 @@ def rule_parse(text):
                     "speak": "Here are the trains", "speak_hi": "ट्रेनें दिखा रही हूं"}
         return clarify("ticket")
 
+    # ---- streaming apps: "play X on Netflix / Prime / Hotstar" (before shopping: "amazon prime") ----
+    if has(t, r"\b(netflix|prime video|amazon prime|prime|hotstar|jiohotstar|disney|zee5|zee 5|sonyliv|sony liv|jiocinema)\b") and \
+            not has(t, r"\b(prime minister|pm)\b"):
+        app_ = ("netflix" if "netflix" in t else "prime" if "prime" in t else
+                "hotstar" if ("hotstar" in t or "disney" in t or "jiocinema" in t) else "zee5" if "zee" in t else "sonyliv")
+        title = strip_words(t, ["open", "netflix", "amazon", "prime", "video", "hotstar", "jiohotstar", "disney", "zee5",
+                                "zee", "5", "sonyliv", "sony", "liv", "jiocinema", "on", "in", "pe", "par", "me", "mein",
+                                "play", "watch", "dekho", "dekhna", "dikhao", "chalao", "lagao", "laga", "do", "karo", "kholo",
+                                "khol", "start", "the", "a", "show", "movie", "series", "film", "app", "se", "hai", "mujhe",
+                                "koi", "kuch", "achhi", "achha", "good", "some", "any", "new", "nayi"])
+        return {"intent": "watch", "app": app_, "title": title}
+
+    # ---- quick-commerce groceries: Zepto / Instamart / BigBasket / Blinkit ----
+    if has(t, r"\b(zepto|instamart|bigbasket|big basket|blinkit)\b"):
+        app_ = ("zepto" if "zepto" in t else "instamart" if "instamart" in t else
+                "bigbasket" if "basket" in t else "blinkit")
+        item = strip_words(drop_budget(t), ["open", "zepto", "instamart", "swiggy", "bigbasket", "big", "basket", "blinkit",
+                                            "se", "pe", "par", "on", "from", "order", "mangao", "mangwao", "karo", "do",
+                                            "buy", "kharido", "le", "aao", "kholo", "khol", "app", "me", "a", "the", "some",
+                                            "kuch", "chahiye", "search"])
+        return {"intent": "grocery", "app": app_, "query": item}
+
     # ---- food delivery ----
     if has(t, r"\b(swiggy|zomato|khana|pizza|biryani|burger|food|dosa|momos|paneer|thali)\b") and \
             has(t, r"\b(order|mangao|swiggy|zomato|khana|food|deliver|delivery|want|chahiye|khana)\b"):
         app_ = "zomato" if "zomato" in t else "swiggy"
         dish = strip_words(t, ["order", "mangao", "swiggy", "zomato", "food", "from", "on", "se", "a", "some",
-                               "deliver", "delivery", "i", "want", "chahiye", "karo", "do", "me", "for", "khana", "open", "kholo",
+                               "deliver", "delivery", "i", "want", "chahiye", "karo", "do", "me", "for", "khana", "open", "kholo", "pe", "par",
                                "khol", "launch", "start", "app"])
         return {"intent": "food", "app": app_, "query": dish}
 
@@ -445,7 +488,8 @@ def rule_parse(text):
                                 "kab", "hai", "jana"])
         if not route:
             return clarify("train")
-        return {"intent": "search", "query": "trains " + route.replace(" se ", " to "), "speak": "Here are the trains",
+        route = re.sub(r"^se\s+", "to ", route.replace(" se ", " to "))
+        return {"intent": "search", "query": "trains " + route, "speak": "Here are the trains",
                 "speak_hi": "ट्रेनें दिखा रही हूं"}
 
     # ---- news ----
@@ -513,6 +557,15 @@ def rule_parse(text):
             return clarify("stock")
         return {"intent": "search", "query": f"{name} share price", "speak": f"Checking {name} share price"}
 
+    # ---- music apps: "play X on spotify" goes to that app, not YouTube ----
+    if has(t, r"\b(spotify|jiosaavn|saavn|youtube music|yt music)\b"):
+        app_ = "spotify" if "spotify" in t else ("saavn" if "saavn" in t else "ytmusic")
+        song = strip_words(t, ["open", "spotify", "jiosaavn", "saavn", "youtube music", "yt music", "on", "in", "and",
+                               "play", "search", "for", "bajao", "chalao", "laga", "lagao", "do", "kholo", "khol", "pe",
+                               "par", "me", "mein", "start", "launch", "go", "to", "some", "a", "the", "gaana", "gana",
+                               "song", "songs", "karo", "music", "app", "se", "suno", "sunao"])
+        return {"intent": "music", "app": app_, "query": song}
+
     # youtube / music
     if has(t, r"\b(youtube|yt)\b") or has(t, r"^(play|laga)\b") or has(t, r"\b(bajao|chalao|lagao)\b") or has(t, r"\b(song|songs|gaana|gana|music|video|bhajan)\b"):
         query = strip_words(t, ["open", "youtube", "yt", "on", "in", "and", "play", "search", "for",
@@ -557,16 +610,32 @@ def rule_parse(text):
             return clarify("call")
         return {"intent": "call", "number": digits}
 
-    # maps
-    if has(t, r"\b(direction|directions|navigate|route|map|maps|where is|near me|nearby|rasta|kaise jaye)\b"):
-        query = strip_words(t, ["show", "me", "get", "give", "directions", "direction", "navigate", "route",
-                                "to", "the", "map", "maps", "open", "on", "where", "is", "rasta", "kaise",
-                                "jaye", "take", "for", "search", "find", "show"])
-        if not query:
+    # maps: "I want to go to Raipur" -> live navigation from current location; "petrol pump near me" -> search
+    nav = has(t, r"\b(go to|want to go|jana|jaana|jaana hai|le chalo|le chal|navigate|navigation|direction|directions|"
+                 r"route|rasta|raasta|kaise jaye|kaise jau|pahunchna|pahuchna|take me|reach)\b")
+    place_q = has(t, r"\b(near me|nearby|paas|where is|kahan hai|kaha hai|map|maps)\b")
+    if nav or place_q:
+        mode = ("walking" if has(t, r"\b(walk|walking|paidal|pedal)\b") else
+                "transit" if has(t, r"\b(bus se|transit|metro)\b") else
+                "two-wheeler" if has(t, r"\b(bike|scooty|scooter)\b") else "driving")
+        dest = strip_words(t, ["open", "google", "maps", "map", "i", "want", "to", "go", "take", "me", "mujhe", "jana",
+                               "jaana", "hai", "se", "tak", "kaise", "jaye", "jau", "rasta", "raasta", "batao", "dikhao",
+                               "le", "chalo", "chal", "navigate", "navigation", "directions", "direction", "route", "the",
+                               "please", "kholo", "khol", "aur", "and", "start", "karo", "ka", "ke", "ki", "pahunchna",
+                               "pahuchna", "how", "reach", "show", "get", "give", "on", "in", "for", "find", "search",
+                               "walk", "walking", "paidal", "bike", "scooty", "scooter", "metro", "transit", "by", "car",
+                               "where", "is", "kahan", "kaha", "near", "nearby", "paas", "mere", "hum", "ko", "a", "chahiye"])
+        dest = re.sub(r"\bbus$", "", dest).strip()
+        if has(t, r"\b(near me|nearby|paas|where is|kahan hai|kaha hai)\b") and not nav:
+            if not dest:
+                return clarify("maps")
+            return {"intent": "maps", "query": dest + (" near me" if has(t, r"\b(near me|nearby|paas)\b") else "")}
+        if not dest:
             if has(t, r"\b(open|kholo|khol)\b"):
-                return {"intent": "open_url", "url": "https://maps.google.com", "speak": "Opening Maps"}
+                return {"intent": "open_url", "url": "https://maps.google.com", "speak": "Opening Maps",
+                        "speak_hi": "मैप खोल रही हूं"}
             return clarify("maps")
-        return {"intent": "maps", "query": query}
+        return {"intent": "navigate", "dest": dest, "mode": mode}
 
     # weather
     if has(t, r"\b(weather|mausam|temperature|rain|baarish)\b"):
@@ -577,6 +646,12 @@ def rule_parse(text):
     if has(t, r"^(search|google|find|look up|search for)\b") or has(t, r"\b(search karo|dhundo|google par|google pe|google on)\b"):
         return {"intent": "search", "query": strip_words(t, ["search", "for", "google", "find", "look", "up",
                                                              "karo", "dhundo", "on", "par", "pe", "kya", "hai"])}
+
+    # ---- photos / gallery -> Google Photos (each brand's own Gallery app has no web link) ----
+    if has(t, r"\b(gallery|galary|photos|photo|pictures|tasveer|tasveeren)\b") and \
+            has(t, r"\b(open|kholo|khol|dikhao|show|dekhna|dekhni|dekho|chalu|meri|mere|my)\b"):
+        return {"intent": "open_url", "url": "https://photos.google.com", "speak": "Opening your photos",
+                "speak_hi": "आपकी फोटो खोल रही हूं"}
 
     # open an app/site
     for name in sorted(APPS, key=len, reverse=True):
@@ -693,6 +768,59 @@ def execute(p, raw_text):
                             f"{name} का इंस्टाग्राम नाम सेव नहीं है, मैसेज खोल रही हूं"), "https://www.instagram.com/direct/inbox/")
         return out(i, T("Opening Instagram messages", "इंस्टाग्राम मैसेज खोल रही हूं"), "https://www.instagram.com/direct/inbox/")
 
+    if i == "music":
+        app_, song = p.get("app", "spotify"), (p.get("query") or "").strip()
+        names = {"spotify": "Spotify", "saavn": "JioSaavn", "ytmusic": "YouTube Music"}
+        name = names.get(app_, "Spotify")
+        if app_ == "spotify":
+            url = f"https://open.spotify.com/search/{q(song)}" if song else "https://open.spotify.com"
+        elif app_ == "saavn":
+            url = f"https://www.jiosaavn.com/search/{q(song)}" if song else "https://www.jiosaavn.com"
+        else:
+            url = f"https://music.youtube.com/search?q={q(song)}" if song else "https://music.youtube.com"
+        if song:
+            return out(i, T(f"Playing {song} on {name}", f"{name} पर चला रही हूं"), url)
+        return out(i, T(f"Opening {name}", f"{name} खोल रही हूं"), url)
+
+    if i == "watch" and p.get("app") == "netflix" and (p.get("title") or "").strip():
+        title = p["title"].strip()
+        tid = next((v for k, v in NETFLIX_TITLES.items() if k in title.lower()), None)
+        if tid:   # opens the show's own page: Netflix shows "Resume" at the episode the user was on
+            return out("watch", T(f"Opening {title} on Netflix", f"नेटफ्लिक्स पर {title} खोल रही हूं"),
+                       f"https://www.netflix.com/title/{tid}")
+
+    if i == "watch":
+        app_, title = p.get("app", "netflix"), (p.get("title") or "").strip()
+        info = {"netflix": ("Netflix", "https://www.netflix.com", "https://www.netflix.com/search?q={}"),
+                "prime": ("Prime Video", "https://www.primevideo.com", "https://www.primevideo.com/search/?phrase={}"),
+                "hotstar": ("JioHotstar", "https://www.hotstar.com", None),
+                "zee5": ("ZEE5", "https://www.zee5.com", None),
+                "sonyliv": ("SonyLIV", "https://www.sonyliv.com", None)}[app_]
+        name, home, search = info
+        if title and search:
+            return out(i, T(f"Finding {title} on {name}", f"{name} पर {title} ढूंढ रही हूं"), search.format(q(title)))
+        if title:
+            return out(i, T(f"Opening {name}. Search for {title} there", f"{name} खोल रही हूं, वहां {title} खोजिए"), home)
+        return out(i, T(f"Opening {name}", f"{name} खोल रही हूं"), home)
+
+    if i == "grocery":
+        app_, item = p.get("app", "blinkit"), (p.get("query") or "").strip()
+        info = {"zepto": ("Zepto", "https://www.zeptonow.com", "https://www.zeptonow.com/search?query={}"),
+                "instamart": ("Instamart", "https://www.swiggy.com/instamart", "https://www.swiggy.com/instamart/search?query={}"),
+                "bigbasket": ("BigBasket", "https://www.bigbasket.com", "https://www.bigbasket.com/ps/?q={}"),
+                "blinkit": ("Blinkit", "https://blinkit.com", "https://blinkit.com/s/?q={}")}[app_]
+        name, home, search = info
+        if item:
+            return out(i, T(f"Showing {item} on {name}. Tap add when you're sure", f"{name} पर {item} दिखा रही हूं। पक्का हो तो ऐड दबाइए"),
+                       search.format(q(item)))
+        return out(i, T(f"Opening {name}", f"{name} खोल रही हूं"), home)
+
+    if i == "navigate":
+        dest, mode = p.get("dest", ""), p.get("mode", "driving")
+        url = ("https://www.google.com/maps/dir/?api=1&destination=" + q(dest) +
+               "&travelmode=" + mode + "&dir_action=navigate")
+        return out(i, T(f"Starting directions to {dest} from your location", f"आपकी जगह से {dest} का रास्ता शुरू कर रही हूं"), url)
+
     if i == "compare":
         item, budget = (p.get("query") or "").strip(), p.get("budget")
         tbs = "p_ord:p" + (f",price:1,ppr_max:{budget}" if budget else "")   # cheapest first, optional max price
@@ -778,7 +906,7 @@ def execute(p, raw_text):
 
     if i == "maps":
         query = p.get("query", "")
-        return out(i, T(f"Finding {query}", "रास्ता दिखा रही हूं"), f"https://www.google.com/maps/search/?api=1&query={q(query)}")
+        return out(i, T(f"Finding {query}", "मैप पर दिखा रही हूं"), f"https://www.google.com/maps/search/?api=1&query={q(query)}")
 
     if i == "open_url" and p.get("url"):
         return out(i, T(p.get("speak") or "Opening it", p.get("speak_hi") or "खोल रही हूं"), p["url"])
